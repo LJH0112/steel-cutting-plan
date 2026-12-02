@@ -88,11 +88,17 @@ def render_pdf(plan, report, summary, notes, paper_size, orientation, section, *
             draw_fitted(can,'[공사구분]  '+meta.get('project_section',''),margin,height-82,content_width-130)
             can.setFont(FONT,9);can.drawRightString(width-margin,height-68,'[날 짜]  '+meta.get('report_date',''))
             if group:
+                stats = plan['summary']
+                order_length = number(stats.get('total_new_stock_length', stats['total_stock_length']), comma=True)
+                cut_length = number(stats.get('total_cut_length', stats['total_parts_length']), comma=True)
+                caption = f'발주 총길이 {order_length}mm · 실제 절단 총길이 {cut_length}mm'
+                draw_fitted(can,caption,margin,height-92,content_width,8)
                 sources=' / '.join(f"{p['number']}={p['inventory_id']}" for p in group['patterns'] if p.get('inventory_id'))
                 approved=', '.join(str(p['number']) for p in group['patterns'] if p.get('approval_id'))
+                direct='    [BOM 길이 직접 발주]' if any(p.get('direct_order') for p in group['patterns']) else ''
                 partition='[BK 전용 구역] ' if group.get('cutting_group')=='BK' else '[일반 부재] ' if report.get('has_bk') else ''
                 pending=f"    [미확정] {group['pending_quantity']}개" if group.get('pending_quantity') else ''
-                draw_fitted(can,partition+f"[재질] {group['material']}    [규격] {group['spec']}    [단위중량]"+('    [재고 패턴] '+sources if sources else '')+('    [승인 패턴] '+approved if approved else '')+pending,margin,height-101,content_width)
+                draw_fitted(can,partition+f"[재질] {group['material']}    [규격] {group['spec']}    [단위중량]"+direct+('    [재고 패턴] '+sources if sources else '')+('    [승인 패턴] '+approved if approved else '')+pending,margin,height-101,content_width)
             can.restoreState()
         return draw
     class NumberedCanvas(canvas.Canvas):
@@ -186,7 +192,7 @@ def render_pdf(plan, report, summary, notes, paper_size, orientation, section, *
         if plan.get('splices'):
             summary_splice=plan['splice_summary']
             status='검토 필요 · 이음 위치/연결 상세 승인 전 제작 확정 아님' if summary_splice['review_required'] else '사용자 승인 입력됨'
-            story += [p(status,heading),p(f"통재 6m {summary_splice['whole_stock_bars']}본; 잔재 연결재 {summary_splice['reused_connectors']}개; 연결재 추가 발주 {summary_splice['extra_connector_stock_bars']}본. 이음 여유 {plan['settings']['splice_allowance']}mm/이음, 절단날 손실 {plan['settings']['kerf']}mm/절단. 두 손실은 별도 계산.")]
+            story += [p(status,heading),p(f"통재 {summary_splice['whole_stock_bars']}본, 잔재 연결재 {summary_splice['reused_connectors']}개, 연결재 추가 발주 {summary_splice['extra_connector_stock_bars']}본. 이음 여유 {plan['settings']['splice_allowance']}mm/이음과 절단날 손실 {plan['settings']['kerf']}mm/절단을 각각 계산합니다.")]
             story.append(table(['부재 번호','규격','완성길이','수량','본재길이','연결재길이','이음/부재','승인 상태'],
                 [[a['title'],a['spec'],a['finished_length'],a['quantity'],a['base_length'],a['connector_length'],a['joint_count'],a['status']]for a in plan['splices']],
                 [80,110,55,35,55,55,45,75]))
@@ -196,7 +202,9 @@ def render_pdf(plan, report, summary, notes, paper_size, orientation, section, *
         story += [p('원본 행별 수량 검증',heading),table(['행','Part Mark','BOM 수량','완성 확정','미확정','제외','제작 절편','판정'],
             [[r[k]for k in ('row','title','required_quantity','planned_quantity','pending_quantity','excluded_quantity','component_quantity','status')]for r in report['reconciliation']],
             [30,100,45,45,45,35,50,90])]
-        story += [Spacer(1,8),p('실제 절단 잔재는 기본 >30mm이며 승인 ID가 있는 예외만 0~30mm를 허용합니다. 승인 이음의 무절단 본재는 날 손실 0mm. 원본 각 행의 제작 수량·길이·미확정 수량을 대조했습니다. 원자재 총중량은 단위중량 미제공 시 공란입니다.')]
+        residual_rule = ('신규 H빔은 사용 가능 길이까지 절단하며 잔재 0mm도 허용합니다. 각파이프·C형강은 BOM 길이로 직접 발주합니다. 기타 절단의 30mm 이하 잔재는 개별 승인합니다. '
+                         if plan['settings'].get('h_beam_extra_length') is not None else '30mm 이하의 절단 잔재는 개별 승인합니다. ')
+        story += [Spacer(1,8),p(residual_rule + '승인 이음의 무절단 본재는 날 손실 0mm입니다. 원본 각 행의 제작 수량·길이·미확정 수량을 대조했습니다. 원자재 총중량은 단위중량 미제공 시 공란입니다.')]
         if plan.get('manufacturing'):
             start_page('purchase-comparison','신규 발주 · 현장 잔재 비교')
             story += [p('신규 발주 총길이를 먼저 최소화하고 같은 길이에서 신규 본수를 최소화합니다. 비교안별 제작 확정·미확정 수량이 다르면 동일 제작 범위의 절감액처럼 해석하지 않습니다. 로스는 날 손실·이음 여유·사용 후 잔재를 포함합니다.'),Spacer(1,8),

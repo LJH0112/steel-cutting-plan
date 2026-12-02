@@ -27,14 +27,14 @@ def legacy_request(**kwargs):
 
 
 
-def part(title, qty, length=2000, **extra):
-    return dict(material='SS275', spec='P100*100*4', length=length,
+def part(title, qty, length=2000, spec='D19', **extra):
+    return dict(material='SS275', spec=spec, length=length,
                 quantity=qty, title=title, **extra)
 
 
 def plan(items, **extra):
-    return plan_by_material(legacy_request(items=items, time_limit=2, **extra),
-                            StockSettings(stock_lengths_by_type=DEFAULT_STOCK_LENGTHS))
+    settings = StockSettings(stock_lengths_by_type={**DEFAULT_STOCK_LENGTHS, '환봉': [6000]})
+    return plan_by_material(legacy_request(items=items, time_limit=2, **extra), settings)
 
 
 def rows(p):
@@ -98,16 +98,17 @@ def test_display_quantity_corruption_is_rejected(monkeypatch):
         build_report(p)
 
 
-def test_splice_rows_only_contain_member_numbers_and_audit_components_separately():
-    p = plan([part('NORMAL', 1, 5600), part('JOINT-A', 2, 6184), part('JOINT-B', 1, 6184)])
+def test_direct_order_rows_preserve_member_numbers_and_finished_quantities():
+    p = plan([part('NORMAL', 1, 5600, spec='P100*100*4'),
+              part('LONG-A', 2, 6184, spec='P100*100*4'),
+              part('LONG-B', 1, 6184, spec='P100*100*4')])
     counts = Counter()
     for row in rows(p):
         counts[row['remarks']] += row['total_quantity']
-    assert counts == {'NORMAL': 1, 'JOINT-A': 4, 'JOINT-B': 2}
-    assert {r['remarks'] for r in rows(p)} == {'NORMAL', 'JOINT-A', 'JOINT-B'}
+    assert counts == {'NORMAL': 1, 'LONG-A': 2, 'LONG-B': 1}
     assert sum(r['planned_quantity'] for r in p['report']['reconciliation']) == 4
-    assert sum(counts.values()) == p['summary']['cut_piece_count'] == 7
-    assert p['splice_summary']['review_required']
+    assert sum(counts.values()) == p['summary']['piece_count'] == 4
+    assert {o['stock_length']: o['quantity'] for o in p['orders']} == {5600: 1, 6184: 3}
 
 
 def test_excel_rows_widths_alignment_and_merges_are_fixed_for_long_names():
@@ -164,9 +165,10 @@ def test_pdf_long_member_id_is_not_lost_in_fixed_height_cells(tmp_path):
 
 
 def test_legacy_member_rows_and_excel_quantities_match_each_source():
-    items = [part('P-01', 3, 2900, source_row=2), part('P-OVER', 1, 6184, source_row=3),
-             {**part('H-01', 2, 7300, source_row=4), 'spec': 'H300*300*10*15'},
-             {**part('PL-01', 1, source_row=5), 'spec': 'PLT12*100'}]
+    items = [part('P-01', 3, 2900, spec='P100*100*4', source_row=2),
+             part('P-OVER', 1, 6184, spec='P100*100*4', source_row=3),
+             part('H-01', 2, 7300, spec='H300*300*10*15', source_row=4),
+             part('PL-01', 1, spec='PLT12*100', source_row=5)]
     request = legacy_request(items=items, time_limit=2)
     settings = StockSettings(stock_lengths_by_type=DEFAULT_STOCK_LENGTHS)
     validation = validate_plan_input(request, settings)
@@ -178,7 +180,7 @@ def test_legacy_member_rows_and_excel_quantities_match_each_source():
     for row in p['report']['reconciliation']:
         expected[row['title']] += row['component_quantity']
         assert row['required_quantity'] == row['planned_quantity'] + row['excluded_quantity']
-    assert actual == +expected == {'P-01': 3, 'P-OVER': 2, 'H-01': 2}
+    assert actual == +expected == {'P-01': 3, 'P-OVER': 1, 'H-01': 2}
     wb = load_workbook(io.BytesIO(export_xlsx(p)))
     exported = Counter()
     for row in wb['조합 리스트'].iter_rows(min_row=5, values_only=True):

@@ -1,10 +1,10 @@
 """BIFF XLS import and Part Mark traces, using a synthetic, non-customer file."""
 import io
 import json
-import os
 import shutil
 import subprocess
 from collections import Counter
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -16,7 +16,7 @@ from app import app
 from steelplan import settings as settings_module
 from steelplan.bom import inspect_bom, parse_bom, read_headers
 from steelplan.exports import export_pdf, export_xlsx
-from steelplan.materials import DEFAULT_STOCK_LENGTHS, classify_material
+from steelplan.materials import DEFAULT_STOCK_LENGTHS, DIRECT_ORDER_TYPES, classify_material
 from steelplan.models import OptimizeRequest, StockSettings
 
 from steelplan.planning import PlanningIssues, plan_by_material, validate_plan_input
@@ -94,8 +94,8 @@ def test_xls_only_reads_ts_bom_and_locks_real_columns(monkeypatch, sheet_name):
 def test_scope_summary_rows_and_original_identifiers_are_preserved():
     parsed = parsed_file()
     items = parsed['items']
-    assert sum(i['quantity'] for i in items) == 15  # Includes 2 angles, without multiplying assembly quantities.
-    assert {classify_material(i['spec']) for i in items} == {'H빔','잔넬','C형강','환봉','T바','앵글'}
+    assert sum(i['quantity'] for i in items) == 16
+    assert {classify_material(i['spec']) for i in items} == set(DEFAULT_STOCK_LENGTHS)
     original = items[0]
     assert original['title'] == 'WBK3' and original['assembly_mark'] == 'B5'
     assert original['quantity'] == 2 and original['length'] == '397.0'
@@ -104,9 +104,11 @@ def test_scope_summary_rows_and_original_identifiers_are_preserved():
     assert original['source_cells']['material'] == '  SS275   '
     assert 'B5-WBK3' in {i['title'] for i in items}  # A literal source ID stays literal.
     reasons = Counter(e['code'] for e in parsed['import_audit']['exclusions'])
-    assert reasons == {'SHEET_NOT_SELECTED':1, 'ASSEMBLY_SUMMARY':1, 'OUTSIDE_PROFILE_SCOPE':3, 'SUBTOTAL':2}
+    assert reasons == {'SHEET_NOT_SELECTED':1, 'ASSEMBLY_SUMMARY':1, 'OUTSIDE_PROFILE_SCOPE':2, 'SUBTOTAL':2}
     assert next(i for i in items if i['title']=='L-01')['quantity'] == 2
-    assert not any(i['title'] in ('P-01','PL-01') for i in items)
+    pipe = next(i for i in items if i['title']=='P-01')
+    assert Decimal(pipe['length']) == 6184 and pipe['quantity'] == 1
+    assert not any(i['title']=='PL-01' for i in items)
 
 
 @pytest.mark.parametrize(('spec', 'expected'), [('T100*50*5','T바'),('T100*50*5*7','T바'),
@@ -118,9 +120,12 @@ def test_t_bar_profile_is_explicit_and_not_an_assembly_mark(spec, expected):
 def test_t_bar_has_no_assumed_length_and_old_settings_migrate_without_overwriting():
     assert DEFAULT_STOCK_LENGTHS['T바'] == []
     old = {k:v for k,v in DEFAULT_STOCK_LENGTHS.items() if k != 'T바'}
-    old['H빔'] = [12000]
+    old.update({'H빔': [12000], '각파이프': [6000], 'C형강': [10000], '환봉': [7000]})
     config = StockSettings(stock_lengths_by_type=old)
-    assert config.stock_lengths_by_type['T바'] == [] and config.stock_lengths_by_type['H빔'] == [12000]
+    assert config.stock_lengths_by_type['T바'] == [] and config.stock_lengths_by_type['환봉'] == [7000]
+    assert config.stock_lengths_by_type['H빔'] == list(range(8000, 16001, 1000))
+    assert config.stock_lengths_by_type['각파이프'] == config.stock_lengths_by_type['C형강'] == []
+    assert config.h_beam_extra_length == 30
     parsed = parsed_file()
     request = legacy_request(items=parsed['items'], import_audit=parsed['import_audit'])
     validation = validate_plan_input(request, config)
@@ -131,12 +136,14 @@ def test_t_bar_has_no_assumed_length_and_old_settings_migrate_without_overwritin
     assert all(o['stock_length'] == 8000 for o in p['orders'] if o['material_type'] == 'T바')
 
 
-def test_ts_bom_policy_cannot_reintroduce_square_pipe_into_the_plan():
+def test_ts_bom_square_pipe_can_be_ordered_without_splicing():
     request = legacy_request(items=[dict(source_format='ts_bom', source_sheet='TS BOM LIST',
         material='SS275',spec='P100*100*4',title='P-01',length=6184,quantity=1)])
-    v = validate_plan_input(request, StockSettings(stock_lengths_by_type=DEFAULT_STOCK_LENGTHS))
-    assert v['issues'][0]['code'] == 'OUTSIDE_PROFILE_SCOPE'
-    assert not v['splice_candidates']
+    config = StockSettings(stock_lengths_by_type=DEFAULT_STOCK_LENGTHS)
+    validation = validate_plan_input(request, config)
+    assert not validation['issues'] and not validation['splice_candidates']
+    order, = plan_by_material(request, config)['orders']
+    assert order['stock_length'] == 6184 and order['quantity'] == 1
 
 
 def test_member_totals_exports_and_original_cells_match_after_xls_import(tmp_path):
@@ -150,7 +157,7 @@ def test_member_totals_exports_and_original_cells_match_after_xls_import(tmp_pat
             for r in pattern['rows']:
                 actual[g['material'],g['spec'],r['remarks']] += r['total_quantity']
     assert actual == expected
-    assert p['summary']['piece_count'] == 15
+    assert p['summary']['piece_count'] == sum(expected.values())
     assert all(r['required_quantity'] == r['planned_quantity'] for r in p['report']['part_mark_reconciliation'])
     wb = load_workbook(io.BytesIO(export_xlsx(p)))
     assert '가져오기 제외' in wb and '원본 셀 추적' in wb and 'Part Mark 수량 검증' in wb
@@ -199,13 +206,13 @@ def test_internal_spaces_not_rewritten_and_no_duplicate_header_guessing():
 
 def test_all_out_of_scope_rows_still_have_visible_exclusions():
     client=TestClient(app)
-    data=ts_xlsx([['P1','P-01','P100*100*4',6184,1,'','SS275','','','']])
+    data=ts_xlsx([['P1','PL-01','PLT12*100',6184,1,'','SS275','','','']])
     response=client.post('/api/preview',files={'file':('bom.xlsx',data)},data={
         'sheet':'TS BOM LIST','header_row':1,'mapping':json.dumps({'material':6,'spec':2,'length':3,'quantity':4})})
     assert response.status_code==200
     d=response.json()
     assert d['items']==[] and d['eligible_rows']==0
-    assert d['import_audit']['exclusions'][0]['title']=='P-01'
+    assert d['import_audit']['exclusions'][0]['title']=='PL-01'
 
 
 def test_xls_missing_ts_bom_does_not_fall_back_to_another_sheet():
@@ -216,51 +223,69 @@ def test_xls_missing_ts_bom_does_not_fall_back_to_another_sheet():
     assert repr('TS ASSEM LIST') in str(error.value)
 
 
-@pytest.mark.skipif(not os.environ.get('STEELPLAN_REAL_BOM'), reason='Set STEELPLAN_REAL_BOM to a local customer XLS; never commit it.')
-def test_supplied_actual_bom_end_to_end():
-    path=Path(os.environ['STEELPLAN_REAL_BOM'])
-    data=path.read_bytes()
-    client=TestClient(app)
-    info=client.post('/api/inspect',files={'file':('BOM.xls',data)}).json()
-    assert [s['name'] for s in info['sheets']]==['TS BOM LIST']
-    s=info['sheets'][0]
-    response=client.post('/api/preview',files={'file':('BOM.xls',data)},data={
-        'sheet':s['name'],'header_row':s['header_row'],'mapping':json.dumps(s['mapping']),'planning_mode':'legacy'})
-    assert response.status_code==200
-    parsed=response.json()
-    assert len(parsed['items'])==141 and sum(i['quantity'] for i in parsed['items'])==292
-    assert [(e['row'],e['quantity'],e['code']) for e in parsed['issues']]==[
-        (459,10,'CUTTING_ALLOWANCE'),(464,5,'STOCK_LENGTH_EXCEEDED')]
-    request={'planning_mode':'legacy','objective':'bar_count','items':parsed['items'],'import_audit':parsed['import_audit'],'time_limit':2}
-    assert client.post('/api/optimize',json=request).status_code==409
-    response=client.post('/api/optimize',json={**request,'exclude_invalid':True,'exclusion_token':parsed['exclusion_token']})
-    assert response.status_code==200
-    p=response.json()
-    assert p['summary']['piece_count']==277 and p['summary']['excluded_piece_count']==15
-    assert len(p['report']['part_mark_reconciliation'])==62
-    assert all(r['required_quantity']==r['planned_quantity']+r['excluded_quantity'] for r in p['report']['part_mark_reconciliation'])
-    # Independent source-cell oracle: never create Ass Mark + Part Mark IDs,
-    # infer quantities from assembly summaries, or pull parts from another sheet.
-    s=xlrd.open_workbook(file_contents=data,on_demand=True).sheet_by_name('TS BOM LIST')
-    source={i+1:s.row_values(i) for i in range(5,s.nrows)}
-    for item in parsed['items']:
-        r=source[item['source_row']]
-        assert (item['title'],item['spec'],item['material'],item['quantity']) == (r[1].strip(),r[2].strip(),r[6].strip(),int(r[4]))
-    actual=Counter()
-    for g in p['report']['combination_groups']:
-        for pattern in g['patterns']:
+def test_supplied_actual_bom_end_to_end(customer_bom):
+    filename, data, source = customer_bom
+    client = TestClient(app)
+    files = {'file': (filename, data)}
+    response = client.post('/api/inspect', files=files)
+    assert response.status_code == 200
+    s, = response.json()['sheets']
+    assert s['name'] == 'TS BOM LIST'
+    response = client.post('/api/preview', files=files, data={
+        'sheet': s['name'], 'header_row': s['header_row'], 'mapping': json.dumps(s['mapping']),
+    })
+    assert response.status_code == 200
+    parsed = response.json()
+    assert parsed['errors'] == []
+    assert {item['source_row']: {
+        'title': item['title'], 'assembly_mark': item['assembly_mark'], 'spec': item['spec'],
+        'material': item['material'], 'length': Decimal(item['length']), 'quantity': item['quantity'],
+    } for item in parsed['items']} == source
+
+    request = {'items': parsed['items'], 'import_audit': parsed['import_audit'], 'time_limit': 2}
+    response = client.post('/api/optimize', json=request)
+    assert response.status_code == 200
+    p = response.json()
+    requested = sum(item['quantity'] for item in source.values())
+    assert p['summary']['input_piece_count'] == requested
+    assert p['summary']['piece_count'] + p['summary']['pending_piece_count'] == requested
+    assert {row['row']: row['required_quantity'] for row in p['report']['reconciliation']} == {
+        row: item['quantity'] for row, item in source.items()
+    }
+    assert all(r['required_quantity'] == r['planned_quantity'] + r['pending_quantity']
+               for r in p['report']['part_mark_reconciliation'])
+
+    expected_direct, actual_direct = Counter(), Counter()
+    for item in source.values():
+        if classify_material(item['spec']) in DIRECT_ORDER_TYPES:
+            expected_direct[item['material'], item['spec'], item['length']] += item['quantity']
+    for order in p['orders']:
+        if order['material_type'] in DIRECT_ORDER_TYPES:
+            actual_direct[order['material'], order['spec'], Decimal(str(order['stock_length']))] += order['quantity']
+            assert order['remnant'] == order['kerf_loss'] == 0
+    assert actual_direct == expected_direct
+
+    for pattern in p['patterns']:
+        assert pattern['remnant'] >= 0
+        assert pattern['stock_length'] == pytest.approx(pattern['parts_length'] + pattern['kerf_loss'] + pattern['remnant'])
+    actual = Counter()
+    for group in p['report']['combination_groups']:
+        for pattern in group['patterns']:
             for row in pattern['rows']:
-                actual[g['material'],g['spec'],row['remarks']]+=row['total_quantity']
-    expected_display=Counter()
-    for r in p['report']['reconciliation']:
-        expected_display[r['material'],r['spec'],'_'.join(v for v in (r['assembly_mark'],r['title']) if v)]+=r['planned_quantity']
-    assert actual==+expected_display
+                actual[group['material'], group['spec'], row['remarks']] += row['total_quantity']
+    expected_display = Counter()
+    for row in p['report']['reconciliation']:
+        item = source[row['row']]
+        mark = '_'.join(value for value in (item['assembly_mark'], item['title']) if value)
+        expected_display[item['material'], item['spec'], mark] += row['planned_quantity']
+    assert actual == +expected_display
     for fmt in ('xlsx','pdf'):
-        output=client.get(f"/api/results/{p['job_id']}.{fmt}")
-        assert output.status_code==200
-        if fmt=='xlsx':
-            wb=load_workbook(io.BytesIO(output.content))
-            assert sum(row[3] for row in wb['Part Mark 수량 검증'].iter_rows(min_row=2,values_only=True))==292
-            assert sum(row[4] for row in wb['Part Mark 수량 검증'].iter_rows(min_row=2,values_only=True))==277
+        output = client.get(f"/api/results/{p['job_id']}.{fmt}")
+        assert output.status_code == 200
+        if fmt == 'xlsx':
+            wb = load_workbook(io.BytesIO(output.content))
+            rows = list(wb['Part Mark 수량 검증'].iter_rows(min_row=2, values_only=True))
+            assert sum(row[3] for row in rows) == requested
+            assert sum(row[4] for row in rows) == p['summary']['piece_count']
         else:
             assert output.content.startswith(b'%PDF-')

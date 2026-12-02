@@ -120,10 +120,12 @@ def styled_sheet(wb, title, headers, rows, widths, paper_size='A4', orientation=
 def summary_text(plan, report):
     s = plan['summary']
     physical = report['output_piece_count']
+    lengths = (f"발주 총길이 {s.get('total_new_stock_length', s['total_stock_length']):g}mm | "
+               f"실제 절단 총길이 {s.get('total_cut_length', s['total_parts_length']):g}mm")
     if plan.get('manufacturing'):
-        return (f"확정 신규발주 {s['bar_count']}본 / {s['total_new_stock_length']:g}mm | 총 로스율 {s['loss_rate']}% | "
+        return (f"확정 신규발주 {s['bar_count']}본 | {lengths} | 총 로스율 {s['loss_rate']}% | "
             f"BOM {s['input_piece_count']}개 = 제작 확정 {s['piece_count']}개 + 미확정 {s['pending_piece_count']}개 | 제작 절편 {physical}개")
-    text = (f"발주 {s['bar_count']}본 | 총 로스율 {s['loss_rate']}% | "
+    text = (f"발주 {s['bar_count']}본 | {lengths} | 총 로스율 {s['loss_rate']}% | "
             f"BOM 완성 부재 {s.get('input_piece_count', s['piece_count'])}개 = "
             f"계산 {s['piece_count']}개 + 제외 {s.get('excluded_piece_count', 0)}개 | 제작 절편 {physical}개")
     if plan.get('splices'):
@@ -133,14 +135,19 @@ def summary_text(plan, report):
 
 def notes_text(plan):
     basis = {'unspecified': '미지정(공란)', 'row_total': 'WEIGHT.KG 행 전체 중량', 'per_piece': 'WEIGHT.KG 개당 중량'}[plan['settings'].get('weight_basis', 'unspecified')]
-    return (f"단위 mm, kg. 원자재의 조합길이·중량·잔철·사용율은 규격 소계에 표시; 소계·합계의 길이는 총 발주 길이. "
-            f"사용율=제작 절편 길이/발주 길이×100. 총 로스율은 잔철+날 손실 기준. "
-            f"원자재 중량은 단위중량 미제공으로 공란. 조합중량 해석: {basis}; 누락·오류가 있으면 소계도 공란. "
-            f"조합길이·잔철은 1본 기준. 길이·등분은 같은 길이의 부재 행에 공통 적용; "
-            f"같은 길이의 총수량 합계=등분×원자재 수량. 비고는 Ass Mark_Part Mark, 수량은 총수량 열에 표시. "
+    extra = plan['settings'].get('h_beam_extra_length')
+    h_beam = (f'신규 H빔 사용 가능 길이는 발주 길이 + {float(extra):g}mm. '
+              '제작 전 실제 입고 길이와 면삭 여유 확인. 각파이프·C형강은 BOM 길이로 직접 발주. ' if extra is not None else '')
+    return ("원자재 길이는 발주 기준 길이이며 소계·합계는 발주 총길이. 원자재의 조합길이·중량·잔철·사용율은 규격 소계에 표시. "
+            "실제 절단 총길이는 가공한 부재 길이의 합. 사용율=부재 길이/사용 가능 길이×100. "
+            + h_beam +
+            f"원자재 중량은 단위중량 미제공으로 공란. 조합중량 해석은 {basis}. 누락·오류가 있으면 소계도 공란. "
+            "조합의 원자재는 발주 기준 길이 또는 보유 잔재의 실측 길이. 조합길이·잔철은 1본 기준. "
+            "길이·등분은 같은 길이의 부재 행에 공통 적용하며 "
+            "같은 길이의 총수량 합계=등분×원자재 수량. 비고는 Ass Mark_Part Mark, 수량은 총수량 열에 표시. "
             + ('원자재 리스트는 확정 신규발주만 집계. 조합에는 확인 재고도 포함하며 재고 ID는 별도 추적. '
-               '총 로스율=(신규+재고 투입길이-확정 완성길이)/(신규+재고 투입길이)×100; 날 손실·이음 여유·사용 후 잔재 포함. '
-               '비교안별 확정/미확정 수량을 함께 확인. 승인 예외 외 실제 절단 잔재 >30mm.' if plan.get('manufacturing') else ''))
+               '총 로스율=(사용 가능 총길이-확정 완성길이)/사용 가능 총길이×100. 날 손실·이음 여유·사용 후 잔재 포함. '
+               '비교안별 확정/미확정 수량 함께 확인.' if plan.get('manufacturing') else ''))
 
 
 def partition_view(plan, partition):
@@ -151,7 +158,9 @@ def partition_view(plan, partition):
     view['output_piece_count']=sum(c['total_quantity'] for g in view['combination_groups'] for p in g['patterns'] for c in p['cuts'])
     selected={**plan,'report':view,'summary':{**plan['summary'],
         'bar_count':stats.get('bar_count',0),'total_new_stock_length':stats.get('new_stock_length',0),
-        'total_stock_length':stats.get('new_stock_length',0),'loss_rate':stats.get('loss_rate',0),
+        'total_stock_length':stats.get('stock_length',0),'total_parts_length':stats.get('combined_length',0),
+        'total_cut_length':stats.get('cut_length',stats.get('combined_length',0)),
+        'loss_rate':stats.get('loss_rate',0),
         'input_piece_count':stats.get('required_quantity',0),'piece_count':stats.get('confirmed_quantity',0),
         'pending_piece_count':stats.get('pending_quantity',0),'excluded_piece_count':stats.get('excluded_quantity',0)}}
     meta={**plan.get('report_metadata',{})}
@@ -199,8 +208,9 @@ def _write_form_sheets(wb, plan, report, paper_size, orientation, material_title
             previous_partition=group['cutting_group']
         sources=' / '.join(f"{p['number']}={p['inventory_id']}" for p in group['patterns'] if p.get('inventory_id'))
         approved=', '.join(str(p['number']) for p in group['patterns'] if p.get('approval_id'))
+        direct='   [BOM 길이 직접 발주]' if any(p.get('direct_order') for p in group['patterns']) else ''
         pending=f"   [미확정] {group['pending_quantity']}개" if group.get('pending_quantity') else ''
-        combo.append([f"[재질] {group['material']}   [규격] {group['spec']}   [단위중량]"+('   [재고 패턴] '+sources if sources else '')+('   [승인 패턴] '+approved if approved else '')+pending])
+        combo.append([f"[재질] {group['material']}   [규격] {group['spec']}   [단위중량]"+direct+('   [재고 패턴] '+sources if sources else '')+('   [승인 패턴] '+approved if approved else '')+pending])
         group_row = combo.max_row
         combo.merge_cells(start_row=group_row, start_column=1, end_row=group_row, end_column=11)
         combo.cell(group_row, 1).fill = PatternFill('solid', fgColor='FFFFFF')
@@ -235,6 +245,10 @@ def _write_form_sheets(wb, plan, report, paper_size, orientation, material_title
             cell.fill=PatternFill('solid',fgColor='FFFF00')
             cell.border=Border(top=Side(style='thin'),bottom=Side(style='thin'),left=Side(style='thin'),right=Side(style='thin'))
     combo.auto_filter.ref = f'A4:K{combo.max_row}'
+    combo.append([summary_text(plan, report)])
+    combo.merge_cells(start_row=combo.max_row, start_column=1, end_row=combo.max_row, end_column=len(COMBINATION_COLUMNS))
+    combo.row_dimensions[combo.max_row].height = 32
+    combo.cell(combo.max_row, 1).alignment = Alignment(wrap_text=True)
     return ws,combo
 
 
@@ -259,10 +273,20 @@ def export_xlsx(plan, paper_size='A4', orientation='portrait', layout='combined'
                  [18, 32, 18, 12, 18, 12, 24, 24, 18, 18, 15], paper_size)
     cfg = plan['settings']
     settings = [['요약', summary_text(plan, report)], ['설명', notes_text(plan)],
-                ['절단날 손실 (mm/개)', cfg['kerf']], ['절단 후 잔재', '>30mm; 무절단 이음 통재는 절단 대상 아님'],
+                ['절단날 손실 (mm/개)', cfg['kerf']],
                 ['계산 상태', '최적해 증명' if plan['summary']['optimal'] else '실행 가능 계획 / 최적해 미확정'],
                 ['인쇄 용지', paper_size + (' 세로' if orientation=='portrait' else ' 가로')]]
-    settings.extend([kind + ' 발주 길이', ', '.join(f'{v:g}' for v in values) if values else '미설정 · 관리자 입력 필요'] for kind, values in cfg.get('stock_lengths_by_type', {}).items())
+    extra = cfg.get('h_beam_extra_length')
+    if extra is not None:
+        settings.extend([['신규 H빔 가산 길이 (mm)', float(extra)],
+                         ['절단 후 잔재', '신규 H빔은 0mm부터 허용. 기타 절단의 30mm 이하는 개별 승인.']])
+    else:
+        settings.append(['절단 후 잔재', '기본 30mm 초과. 승인된 이음의 통재는 무절단.'])
+    for kind, values in cfg.get('stock_lengths_by_type', {}).items():
+        setting = ', '.join(f'{v:g}' for v in values)
+        if not values:
+            setting = 'BOM 길이 직접 발주' if kind in ('각파이프', 'C형강') else '미설정 · 관리자 입력 필요'
+        settings.append([kind + ' 발주 길이', setting])
     settings.extend([f"{r['material']} / {r['spec']}", r['detail']] for r in plan['statuses'])
     if plan.get('splices'):
         settings.extend([['이음 제작 여유 (mm/이음)', cfg['splice_allowance']],

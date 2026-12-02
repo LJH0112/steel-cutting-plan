@@ -34,14 +34,15 @@ def item(length, qty=1, title='B-01', **more):
     return {'material': 'SS275', 'spec': 'P100*100*4', 'length': length, 'quantity': qty, 'title': title, **more}
 
 
-def test_long_pipe_defaults_to_splice_and_preserves_original_counts():
+def test_long_pipe_orders_bom_length_and_preserves_original_counts():
     p = make_plan([item(6184, 2, source_row=4)])
     assert p['excluded'] == []
-    assert p['splices'][0]['connector_length'] == 189
-    assert p['splices'][0]['review_required'] is True
-    assert p['summary']['bar_count'] == 3  # 2 whole base bars + 1 connector stock.
+    order, = p['orders']
+    assert (order['stock_length'], order['quantity'], order['total_length']) == (6184, 2, 12368)
+    assert p['summary']['bar_count'] == 2
+    assert p['summary']['total_cut_length'] == 0
     row = p['report']['reconciliation'][0]
-    assert (row['required_quantity'], row['planned_quantity'], row['excluded_quantity'], row['component_quantity']) == (2, 2, 0, 4)
+    assert (row['required_quantity'], row['planned_quantity'], row['excluded_quantity'], row['component_quantity']) == (2, 2, 0, 2)
     assert row['row'] == 4 and row['title'] == 'B-01'
 
 
@@ -49,7 +50,7 @@ def test_duplicate_titles_and_lengths_are_audited_per_original_row():
     p = make_plan([item(2000, 2, 'SAME', source_row=2), item(2000, 3, 'SAME', source_row=3),
                    item(6184, 2, 'SAME', source_row=4)])
     rows = p['report']['reconciliation']
-    assert [(r['row'], r['planned_quantity'], r['component_quantity'])for r in rows] == [(2,2,2),(3,3,3),(4,2,4)]
+    assert [(r['row'], r['planned_quantity'], r['component_quantity'])for r in rows] == [(2,2,2),(3,3,3),(4,2,2)]
     assert sum(r['required_quantity'] for r in rows) == sum(r['planned_quantity'] + r['excluded_quantity'] for r in rows) == 7
 
 
@@ -114,6 +115,6 @@ def test_windows_launcher_pins_python_and_pauses_on_every_failure():
 
 
 def test_pattern_with_many_wrapped_bom_names_can_continue_on_next_page():
-    p = make_plan([item(500+i, title=f'TAG-{i:02d}-'+'긴번호'*26) for i in range(8)])
+    p = make_plan([item(500+i, title=f'TAG-{i:02d}-'+'긴번호'*26, spec='[125*65*6*8') for i in range(8)])
     assert p['report']['output_piece_count']==8
     assert export_pdf(p).startswith(b'%PDF-')

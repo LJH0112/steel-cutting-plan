@@ -4,7 +4,6 @@ import re
 import shutil
 import subprocess
 from collections import Counter
-from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -16,7 +15,7 @@ from steelplan.exports import export_pdf, export_xlsx
 from steelplan.materials import DEFAULT_STOCK_LENGTHS
 from steelplan.models import OptimizeRequest, StockSettings
 
-from steelplan.planning import PlanningIssues, plan_by_material, validate_plan_input
+from steelplan.planning import plan_by_material, validate_plan_input
 from steelplan.reports import MATERIAL_COLUMNS, COMBINATION_COLUMNS, build_report
 
 
@@ -29,13 +28,13 @@ def legacy_request(**kwargs):
 
 
 
-def part(length, quantity=1, title='A', weight='', **extra):
-    return dict(material='SS275', spec='P100*100*4', length=length, quantity=quantity, title=title, weight=weight, **extra)
+def part(length, quantity=1, title='A', weight='', spec='D19', **extra):
+    return dict(material='SS275', spec=spec, length=length, quantity=quantity, title=title, weight=weight, **extra)
 
 
 def plan(items, **extra):
-    return plan_by_material(legacy_request(items=items, time_limit=2, **extra),
-                            StockSettings(stock_lengths_by_type=DEFAULT_STOCK_LENGTHS))
+    settings = StockSettings(stock_lengths_by_type={**DEFAULT_STOCK_LENGTHS, '환봉': [6000]})
+    return plan_by_material(legacy_request(items=items, time_limit=2, **extra), settings)
 
 
 def pattern_plan(**extra):
@@ -127,93 +126,27 @@ def test_legacy_mixed_material_plan_and_export_quantities_match():
     assert p['summary']['input_piece_count'] == 17
     assert p['summary']['piece_count'] == 16 and p['summary']['excluded_piece_count'] == 1
     output = sum(c['total_quantity'] for g in p['report']['combination_groups'] for pat in g['patterns'] for c in pat['cuts'])
-    assert output == 17
+    assert output == 16
     wb = load_workbook(io.BytesIO(export_xlsx(p)))
     assert sum(row[8] or 0 for row in wb['조합 리스트'].iter_rows(min_row=5, values_only=True) if row[0] != '합 계') == output
 
 
-def test_explicit_strict_mode_does_not_split_or_weld_long_pipe():
-    with pytest.raises(PlanningIssues) as error:
-        plan([part(6184, title='LONG', source_row=8), part(2000, title='NORMAL')], enable_splice_planning=False)
-    assert error.value.issues[0]['code'] == 'STOCK_LENGTH_EXCEEDED'
-    assert error.value.issues[0]['row'] == 8 and error.value.issues[0]['quantity'] == 1
-    assert error.value.issues[0]['length'] == '6184'
-
-
-def check_splice_quantities(p):
-    s = p['summary']
-    assert s['input_piece_count'] == s['piece_count'] + s['excluded_piece_count']
-    assert p['report']['output_piece_count'] == s['cut_piece_count']
-    assert sum(pat['bar_count'] for pat in p['patterns']) == s['bar_count']
-    assert Decimal(str(s['total_parts_length'])) - Decimal(str(s['total_splice_allowance'])) == Decimal(str(s['finished_parts_length']))
-    assert Decimal(str(s['total_stock_length'])) == Decimal(str(s['total_parts_length'])) + Decimal(str(s['total_kerf_loss'])) + Decimal(str(s['total_remnant']))
-    for pat in p['patterns']:
-        if pat.get('uncut'):
-            assert pat['parts_length'] == 6000 and pat['remnant'] == pat['kerf_loss'] == 0
-        else:
-            assert pat['remnant'] > 30
-
-
-def test_opt_in_splice_6184_uses_6000_base_and_189_connector():
-    p = plan([part(6184, 2, 'J-01')], enable_splice_planning=True)
-    assert p['splices'][0]['base_length'] == 6000
-    assert p['splices'][0]['connector_length'] == 189
-    assert p['splices'][0]['review_required']
-    assert not p['summary']['optimal']
-    assert p['splice_summary']['whole_stock_bars'] == 2
-    assert p['splice_summary']['extra_connector_stock_bars'] == 1
-    assert p['summary']['bar_count'] == 3
-    assert p['summary']['total_splice_allowance'] == 10
+@pytest.mark.parametrize(('spec', 'length'), [('P100*100*4', 6184), ('C150*75*20*3.2', 10895)])
+@pytest.mark.parametrize('enable_splice_planning', [False, True])
+def test_legacy_splice_options_keep_direct_orders_at_the_bom_length(spec, length, enable_splice_planning):
+    p = plan([part(length, 2, 'LONG', spec=spec, source_row=8)],
+             enable_splice_planning=enable_splice_planning, splice_details_approved=True, kerf=100)
+    assert not p.get('splices') and not p.get('remnant_reuse')
     assert p['excluded'] == []
-    rows = [r for g in p['report']['combination_groups'] for pat in g['patterns'] for r in pat['rows']]
-    assert {r['remarks'] for r in rows} == {'J-01'}
-    assert {r['length'] for r in rows} == {6000, 189}
-    assert {a['role'] for r in rows for a in r['allocations']} == {'본재', '연결재'}
-    check_splice_quantities(p)
-    assert export_pdf(p).startswith(b'%PDF-')
-
-
-def test_connector_uses_matching_remnant_before_new_stock():
-    p = plan([part(5600, title='N-01'), part(6184, title='J-01')], enable_splice_planning=True)
-    assert p['splice_summary']['reused_connectors'] == 1
-    assert p['splice_summary']['extra_connector_stock_bars'] == 0
-    assert p['summary']['bar_count'] == 2
-    audit = p['remnant_reuse'][0]
-    assert audit['before'] == 397 and audit['after'] == 205
-    assert audit['length'] == 189 and audit['title'] == 'J-01'
-    check_splice_quantities(p)
-
-
-@pytest.mark.parametrize('change', [{'material': 'SM355'}, {'spec': 'P150*150*4'}])
-def test_other_material_or_section_remnant_cannot_be_used(change):
-    p = plan([{**part(5600, title='N-01'), **change}, part(6184, title='J-01')], enable_splice_planning=True)
-    assert p['splice_summary']['reused_connectors'] == 0
-    assert p['splice_summary']['extra_connector_stock_bars'] == 1
-    check_splice_quantities(p)
-
-
-@pytest.mark.parametrize('change', [{'reusable_remnant_min': 500}, {'kerf': 100}])
-def test_reuse_threshold_and_kerf_are_respected(change):
-    p = plan([part(5600), part(6184)], enable_splice_planning=True, **change)
-    assert p['splice_summary']['reused_connectors'] == 0
-    check_splice_quantities(p)
-
-
-@pytest.mark.parametrize('length', [6001, 6184, 11995, 12000, 18000, 99999])
-def test_multi_joint_and_whole_connector_lengths_reconcile(length):
-    p = plan([part(length)], enable_splice_planning=True)
-    check_splice_quantities(p)
-
-
-def test_splice_confirmation_only_from_explicit_user_input():
-    p = plan([part(6184)], enable_splice_planning=True, splice_details_approved=True)
-    assert not p['splice_summary']['review_required']
-    assert p['splices'][0]['status'] == '사용자 승인 입력됨'
-
-
-def test_square_pipe_setting_stays_6000():
-    with pytest.raises(ValueError, match='6000mm 고정'):
-        StockSettings(stock_lengths_by_type={**DEFAULT_STOCK_LENGTHS, '각파이프': [8000]})
+    order, = p['orders']
+    assert (order['stock_length'], order['quantity'], order['total_length']) == (length, 2, length * 2)
+    pattern, = p['patterns']
+    assert pattern['direct_order']
+    assert pattern['remnant'] == pattern['kerf_loss'] == 0
+    report_pattern, = p['report']['combination_groups'][0]['patterns']
+    row, = report_pattern['rows']
+    assert (row['remarks'], row['length'], row['total_quantity']) == ('LONG', length, 2)
+    assert row['allocations'][0]['row'] == 8
 
 
 def test_pdf_text_contains_headers_source_ids_and_exceptions(tmp_path):
@@ -233,7 +166,7 @@ def test_long_pdf_repeats_section_and_headers_without_losing_bom_numbers(tmp_pat
     path = tmp_path / 'long.pdf'; path.write_bytes(export_pdf(p))
     text = subprocess.check_output(['pdftotext', '-layout', str(path), '-'], text=True)
     compact = ''.join(text.split())
-    assert compact.count('[재질]SS275[규격]P100*100*4[단위중량]') >= 2
+    assert compact.count('[재질]SS275[규격]D19[단위중량]') >= 2
     assert all(f'BOM-{i:03d}' in text for i in range(100))
     assert p['report']['output_piece_count'] == 100
 

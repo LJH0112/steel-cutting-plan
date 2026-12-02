@@ -1,16 +1,19 @@
 """Explicit section classification and editable order-length defaults."""
 import re
 
+H_BEAM_ORDER_LENGTHS = tuple(range(8000, 16001, 1000))
+DIRECT_ORDER_TYPES = frozenset(('각파이프', 'C형강'))
+
 DEFAULT_STOCK_LENGTHS = {
-    'H빔': list(range(8000, 16001, 1000)),
-    '각파이프': [6000],
+    'H빔': list(H_BEAM_ORDER_LENGTHS),
+    '각파이프': [],  # Ordered at the finished BOM length.
     '잔넬': [10000],
     '앵글': [10000],
-    'C형강': [10000],
+    'C형강': [],
     '환봉': [6000, 8000],
     'T바': [],  # No assumed stock length: an administrator must supply it.
 }
-TS_BOM_MATERIAL_TYPES = frozenset(('H빔', '잔넬', 'C형강', '환봉', 'T바', '앵글'))
+TS_BOM_MATERIAL_TYPES = frozenset(DEFAULT_STOCK_LENGTHS)
 NUMBER = r'\d+(?:\.\d+)?'
 DIM = rf'[xX×*]{NUMBER}'
 SECTION_PATTERNS = (

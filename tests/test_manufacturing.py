@@ -1,11 +1,9 @@
 import io
-import os
 import random
 import shutil
 import subprocess
 from collections import Counter
 from decimal import Decimal
-from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -13,19 +11,24 @@ from openpyxl import load_workbook
 
 from app import app
 from steelplan.bom import inspect_bom, parse_bom
-from steelplan.materials import DEFAULT_STOCK_LENGTHS
+from steelplan.materials import DEFAULT_STOCK_LENGTHS, DIRECT_ORDER_TYPES, classify_material
+from steelplan.member_groups import member_group
 from steelplan.models import OptimizeRequest, StockSettings, RemnantStock
 from steelplan.optimizer import optimize, units, MIN_REMAINDER
 from steelplan.planning import plan_by_material, validate_plan_input
 from steelplan.exports import export_xlsx,export_pdf
 
 
+CHANNEL = '[125*65*6*8'
+H_BEAM = 'H300*300*10*15'
+
+
 def part(length,qty=1,title='WBK3',**extra):
-    return dict(material='SS275',spec='C100*50*20*2.3',assembly_mark='B5',title=title,length=length,quantity=qty,**extra)
+    return dict(material='SS275',spec=CHANNEL,assembly_mark='B5',title=title,length=length,quantity=qty,**extra)
 
 
 def inventory(length=500,qty=1,confirmed=True,**extra):
-    return dict(id='R1',material='SS275',spec='C100*50*20*2.3',length=length,quantity=qty,confirmed=confirmed,**extra)
+    return dict(id='R1',material='SS275',spec=CHANNEL,length=length,quantity=qty,confirmed=confirmed,**extra)
 
 
 def settings():return StockSettings(stock_lengths_by_type=DEFAULT_STOCK_LENGTHS)
@@ -45,13 +48,16 @@ def assert_quantities(p):
     assert s['input_piece_count']==s['piece_count']+s['pending_piece_count']
     assert s['total_stock_length']==pytest.approx(s['total_parts_length']+s['total_kerf_loss']+s['total_remnant'])
     assert s['total_parts_length']-s['total_splice_allowance']==pytest.approx(s['finished_parts_length'])
-    assert sum(o['total_length'] for o in p['orders'])==s['total_new_stock_length']
+    assert sum(o['total_length'] for o in p['orders'])==pytest.approx(s['total_new_stock_length'])
     for r in p['report']['reconciliation']:
         assert r['required_quantity']==r['planned_quantity']+r['pending_quantity']+r['excluded_quantity']
     for pat in p['patterns']:
         cuts=sum(c['length']*c['quantity'] for c in pat['cuts'])
         assert cuts+pat['kerf_loss']+pat['remnant']==pytest.approx(pat['stock_length'])
-        assert pat['remnant']>30 or pat.get('approval_id')
+        if pat.get('direct_order') or 'order_length' in pat or pat.get('approval_id'):
+            assert pat['remnant']>=0
+        else:
+            assert pat['remnant']>30
 
 
 def test_new_length_priority_can_order_more_bars_to_buy_less():
@@ -136,7 +142,7 @@ def test_verified_inventory_is_finite_and_jointly_packed_with_new_stock():
     assert_quantities(p)
 
 
-@pytest.mark.parametrize(('change'),[{'material':'SM355'},{'spec':'C150*75*20*3.2'},{'confirmed':False}])
+@pytest.mark.parametrize(('change'),[{'material':'SM355'},{'spec':'[150*75*6.5*10'},{'confirmed':False}])
 def test_wrong_material_spec_or_unverified_inventory_is_not_used(change):
     stock=inventory();stock.update(change)
     r=OptimizeRequest(items=[part(10050)],remnant_inventory=[stock],time_limit=1)
@@ -232,11 +238,56 @@ def test_two_approvals_cannot_spend_the_same_inventory_twice():
 
 
 def test_transport_and_processing_limits_keep_allowed_material_lengths():
-    r=OptimizeRequest(items=[{**part(7300,3),'spec':'H300*300*10*15'}],transport_max_length=12000,processing_max_length=9000,time_limit=1)
+    r=OptimizeRequest(items=[{**part(7300,3),'spec':H_BEAM}],transport_max_length=12000,processing_max_length=9000,time_limit=1)
     p=run(r)
-    assert all(o['stock_length'] in [8000,9000] for o in p['orders'])
-    assert all(o['stock_length'] in DEFAULT_STOCK_LENGTHS[o['material_type']] for o in p['orders'])
+    order,=p['orders']
+    assert (order['stock_length'],order['usable_stock_length'])==(8000,8030)
+    assert all(pat['stock_length']<=9000 for pat in p['patterns'])
+    without_9m_bar=run(r.model_copy(update={'items':[r.items[0].model_copy(update={'length':Decimal('9027')})]}))
+    assert without_9m_bar['pending'][0]['code']=='LARGE_SPLICE_REVIEW'
+    assert without_9m_bar['summary']['bar_count']==0
     assert_quantities(p)
+
+
+@pytest.mark.parametrize(('stock_length','uses_inventory'),[('8030',False),('8030.001',True)])
+def test_h_beam_inventory_retains_existing_remainder_floor(stock_length,uses_inventory):
+    r=OptimizeRequest(items=[{**part(7997),'spec':H_BEAM}],
+        remnant_inventory=[{**inventory(stock_length),'spec':H_BEAM}],time_limit=1)
+    p=run(r)
+    pattern,=p['patterns']
+    assert bool(p['inventory_usage'])==uses_inventory
+    assert pattern['remnant']==(30.001 if uses_inventory else 30)
+    assert p['summary']['total_new_stock_length']==(0 if uses_inventory else 8000)
+    assert_quantities(p)
+
+
+def test_h_beam_short_splice_uses_physical_base_and_nominal_order_length():
+    r=OptimizeRequest(items=[{**part(16080),'spec':H_BEAM}],
+        remnant_inventory=[{**inventory(500),'spec':H_BEAM}],time_limit=2)
+    r,candidate=approved(r)
+    assert (candidate['order_length'],candidate['base_length'],candidate['connector_length'])==(16000,16030,55)
+    p=run(r)
+    assert (p['summary']['piece_count'],p['summary']['pending_piece_count'])==(1,0)
+    order,=p['orders']
+    assert (order['stock_length'],order['usable_stock_length'])==(16000,16030)
+    assert p['inventory_usage'][0]['used_length']==58
+    assert_quantities(p)
+
+
+@pytest.mark.parametrize('spec',['P100*100*4','C150*75*20*3.2'])
+def test_direct_order_ignores_inventory_and_respects_physical_length_limits(spec):
+    r=OptimizeRequest(items=[{**part(6184,2),'spec':spec}],
+        remnant_inventory=[{**inventory(6250),'spec':spec}],processing_max_length=6300,time_limit=1)
+    p=run(r)
+    assert not p['inventory_usage'] and not p['manufacturing']['candidates']
+    order,=p['orders']
+    assert order['direct_order'] and (order['stock_length'],order['quantity'])==(6184,2)
+    assert_quantities(p)
+
+    capped=run(r.model_copy(update={'processing_max_length':Decimal('6183.999')}))
+    assert not capped['orders'] and not capped['manufacturing']['candidates']
+    assert capped['pending'][0]['code']=='LENGTH_LIMIT'
+    assert capped['summary']['pending_piece_count']==2
 
 
 def test_firm_orders_exports_pending_quantities_and_combined_marks(tmp_path):
@@ -280,23 +331,33 @@ def test_all_pending_has_zero_firm_orders_but_exports_the_entire_bom():
     assert export_xlsx(p).startswith(b'PK') and export_pdf(p).startswith(b'%PDF-')
 
 
-@pytest.mark.skipif(not os.environ.get('STEELPLAN_REAL_BOM'),reason='Set a local actual BOM path; customer data is not committed.')
-def test_actual_ts_bom_all_292_parts_are_accounted_for_before_and_after_approval():
-    data=Path(os.environ['STEELPLAN_REAL_BOM']).read_bytes();sheet=inspect_bom(data)['sheets'][0]
-    parsed=parse_bom(data,sheet['name'],sheet['header_row'],sheet['mapping'])
-    r=OptimizeRequest(items=parsed['items'],import_audit=parsed['import_audit'],time_limit=2)
-    p=run(r)
-    assert (p['summary']['input_piece_count'],p['summary']['piece_count'],p['summary']['pending_piece_count'])==(292,277,15)
-    assert [(row['row'],row['quantity'],row['code']) for row in p['pending']]==[(459,10,'SHORT_REMNANT_REVIEW'),(464,5,'LARGE_SPLICE_REVIEW')]
-    for row in p['report']['part_mark_reconciliation']:
-        assert row['required_quantity']==row['planned_quantity']+row['pending_quantity']
-    assert any(row['remarks']=='B5_WBK3' for g in p['report']['combination_groups'] for pp in g['patterns'] for row in pp['rows'])
-    v=validate_plan_input(r,settings())
-    c=next(c for c in v['candidate_reviews'] if c['kind']=='SHORT_REMNANT_PATTERN' and any(m['title']=='MPU6' for m in c['members']))
-    p=run(r.model_copy(update={'proposal_token':v['proposal_token'],'approved_candidate_ids':[c['id']]}))
-    assert (p['summary']['piece_count'],p['summary']['pending_piece_count'])==(287,5)
-    assert p['pending'][0]['title']=='MPU7'
-    assert_quantities(p)
-    # Every direct planned source is counted by the actual row, including duplicate Part Marks.
-    assert len(p['report']['reconciliation'])==141
-    assert len(p['report']['part_mark_reconciliation'])==62
+def test_actual_ts_bom_accounts_for_all_source_rows_and_exact_length_orders(customer_bom):
+    _, data, source_rows = customer_bom
+    sheet, = inspect_bom(data)['sheets']
+    parsed = parse_bom(data, sheet['name'], sheet['header_row'], sheet['mapping'])
+    assert not parsed['errors']
+    expected_direct_orders = Counter()
+    for row in source_rows.values():
+        if classify_material(row['spec']) in DIRECT_ORDER_TYPES:
+            cutting_group = member_group({'source_format': 'ts_bom', 'title': row['title']})
+            key = cutting_group, row['material'], row['spec'], units(row['length'])
+            expected_direct_orders[key] += row['quantity']
+
+    assert source_rows
+    plan = run(OptimizeRequest(items=parsed['items'], import_audit=parsed['import_audit'], time_limit=2))
+    assert plan['summary']['input_piece_count'] == sum(row['quantity'] for row in source_rows.values())
+    assert len(plan['report']['reconciliation']) == len(source_rows)
+    for row in plan['report']['reconciliation']:
+        assert row['required_quantity'] == source_rows[row['row']]['quantity']
+        if classify_material(row['spec']) in DIRECT_ORDER_TYPES:
+            assert row['planned_quantity'] == row['required_quantity']
+    direct_orders = Counter({(order['cutting_group'], order['material'], order['spec'], units(order['stock_length'])):
+        order['quantity'] for order in plan['orders'] if order.get('direct_order')})
+    assert direct_orders == expected_direct_orders
+    for pattern in plan['patterns']:
+        if pattern['material_type'] in DIRECT_ORDER_TYPES:
+            assert pattern['direct_order'] and pattern['kerf_loss'] == pattern['remnant'] == 0
+        elif pattern['material_type'] == 'H빔' and not pattern.get('inventory_id'):
+            assert pattern['order_length'] in DEFAULT_STOCK_LENGTHS['H빔']
+            assert pattern['stock_length'] == pattern['order_length'] + float(settings().h_beam_extra_length)
+    assert_quantities(plan)

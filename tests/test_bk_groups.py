@@ -1,27 +1,25 @@
 """BK partitioning keeps quantities, approvals, stock and the four forms separate."""
 import io
 import json
-import os
 import shutil
 import subprocess
 from collections import Counter
-from pathlib import Path
 from zipfile import ZipFile
 
 import pytest
-import xlrd
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 
 from app import app
 from steelplan import settings as settings_module
-from steelplan.bom import inspect_bom, parse_bom
 from steelplan.exports import export_xlsx, export_pdf_zip
 from steelplan.materials import DEFAULT_STOCK_LENGTHS
+from steelplan.member_groups import member_group
 from steelplan.models import BOMItem, OptimizeRequest, StockSettings
 from steelplan.planning import plan_by_material, validate_plan_input
 
 PRIMARY=['BK 조합','BK 원자재','거더 조합','거더 원자재']
+CHANNEL = '[125*65*6*8'
 
 
 @pytest.fixture(autouse=True)
@@ -32,7 +30,7 @@ def isolated_settings(tmp_path,monkeypatch):
 
 def part(title,length=2000,qty=1,**more):
     return {'source_format':'ts_bom','source_sheet':'TS BOM LIST','material':'SS275',
-        'spec':'C100*50*20*2.3','assembly_mark':'A1','title':title,'length':length,'quantity':qty,**more}
+        'spec':CHANNEL,'assembly_mark':'A1','title':title,'length':length,'quantity':qty,**more}
 
 
 def config():return StockSettings(stock_lengths_by_type=DEFAULT_STOCK_LENGTHS)
@@ -74,7 +72,7 @@ def test_same_material_spec_and_length_never_mix_between_bk_and_girders(mode):
 @pytest.mark.parametrize('inventory_group',['GENERAL','BK'])
 def test_finite_remnants_are_reserved_for_one_cutting_group(inventory_group):
     request=OptimizeRequest(items=[part('NORMAL'),part('WBK3')],time_limit=2,
-        remnant_inventory=[dict(id='R1',material='SS275',spec='C100*50*20*2.3',length=5000,
+        remnant_inventory=[dict(id='R1',material='SS275',spec=CHANNEL,length=5000,
             quantity=1,confirmed=True,cutting_group=inventory_group)])
     p=run(request)
     assert p['summary']['piece_count']==2 and p['summary']['bar_count']==1
@@ -101,7 +99,7 @@ def test_short_remnant_approval_is_also_separate_for_bk():
 
 def test_splice_candidates_only_use_inventory_in_the_same_partition():
     request=OptimizeRequest(items=[part('NORMAL',10050),part('WBK3',10050)],time_limit=2,
-        remnant_inventory=[dict(id=key,material='SS275',spec='C100*50*20*2.3',length=500,
+        remnant_inventory=[dict(id=key,material='SS275',spec=CHANNEL,length=500,
             quantity=1,confirmed=True,cutting_group=group)for key,group in [('RG','GENERAL'),('RB','BK')]])
     v=validate_plan_input(request,config())
     candidates=[c for c in v['candidate_reviews'] if c['kind']=='SMALL_SPLICE']
@@ -187,26 +185,27 @@ def test_only_pending_bk_still_has_all_four_forms(tmp_path):
             assert ('BK1' in text)==name.startswith('BK ')
 
 
-@pytest.mark.skipif(not os.environ.get('STEELPLAN_REAL_BOM'),reason='Local customer BOM is not committed.')
-def test_actual_bom_partition_and_source_row_quantities_are_conserved():
-    data=Path(os.environ['STEELPLAN_REAL_BOM']).read_bytes()
-    book=xlrd.open_workbook(file_contents=data,on_demand=True);ws=book.sheet_by_name('TS BOM LIST')
-    original={i+1:int(ws.cell_value(i,4)) for i in range(5,ws.nrows)
-        if str(ws.cell_value(i,1)).strip().upper().startswith(('BK','WBK','FBK')) and str(ws.cell_value(i,6)).strip()}
-    book.release_resources()
-    assert len(original)==50 and sum(original.values())==73
-    client=TestClient(app);parsed=preview(client,data,'different_file_name.xls')
-    assert {i['source_row']:i['quantity']for i in parsed['items'] if i['cutting_group']=='BK'}==original
-    request=OptimizeRequest(items=parsed['items'],import_audit=parsed['import_audit'],time_limit=2)
-    p=run(request)
-    stats={r['cutting_group']:r for r in p['report']['cutting_group_summaries']}
-    assert stats['BK']['required_quantity']==stats['BK']['confirmed_quantity']==73
-    assert stats['GENERAL']['required_quantity']==219
-    assert stats['GENERAL']['confirmed_quantity']==204 and stats['GENERAL']['pending_quantity']==15
-    assert sum(r['required_quantity']for r in stats.values())==292
-    assert len(p['report']['reconciliation'])==141
-    assert all(r['required_quantity']==r['planned_quantity']+r['pending_quantity'] for r in p['report']['reconciliation'])
-    wb=load_workbook(io.BytesIO(export_xlsx(p,layout='split')))
-    assert sum(counts_in_sheet(wb['BK 조합']).values())==73
-    assert sum(counts_in_sheet(wb['거더 조합']).values())==204
-    assert p['summary']['piece_count']==277 and p['summary']['pending_piece_count']==15
+def test_actual_bom_partition_and_source_row_quantities_are_conserved(customer_bom):
+    filename, data, source = customer_bom
+    original = {
+        row: (member_group({'source_format': 'ts_bom', 'title': item['title']}), item['quantity'])
+        for row, item in source.items()
+    }
+    parsed = preview(TestClient(app), data, filename)
+    assert parsed['errors'] == []
+    assert {i['source_row']: (i['cutting_group'], i['quantity']) for i in parsed['items']} == original
+    request = OptimizeRequest(items=parsed['items'], import_audit=parsed['import_audit'], time_limit=2)
+    plan = run(request)
+    expected_counts = Counter()
+    for group, quantity in original.values():
+        expected_counts[group] += quantity
+    stats = {row['cutting_group']: row for row in plan['report']['cutting_group_summaries']}
+    for group, row in stats.items():
+        assert row['required_quantity'] == expected_counts[group]
+        assert row['required_quantity'] == row['confirmed_quantity'] + row['pending_quantity']
+    assert len(plan['report']['reconciliation']) == len(source)
+    assert all(row['required_quantity'] == row['planned_quantity'] + row['pending_quantity']
+               for row in plan['report']['reconciliation'])
+    workbook = load_workbook(io.BytesIO(export_xlsx(plan, layout='split')))
+    assert sum(counts_in_sheet(workbook['BK 조합']).values()) == stats['BK']['confirmed_quantity']
+    assert sum(counts_in_sheet(workbook['거더 조합']).values()) == stats['GENERAL']['confirmed_quantity']

@@ -188,15 +188,16 @@ def test_entire_workflow_sample_import_optimize_exports():
     assert response.status_code == 200
     plan = response.json()
     assert plan['summary']['piece_count'] == 48
-    assert plan['summary']['bar_count'] == 12
-    assert all(p['remnant'] > 30 for p in plan['patterns'])
+    assert plan['summary']['bar_count'] == 25
+    assert {o['stock_length']: o['quantity'] for o in plan['orders'] if o['material_type'] == 'C형강'} == {1500: 10, 2900: 8}
+    assert all(p['remnant'] >= 0 for p in plan['patterns'])
     xlsx = client.get(f"/api/results/{plan['job_id']}.xlsx")
     assert xlsx.status_code == 200
     wb = load_workbook(io.BytesIO(xlsx.content), data_only=False)
     assert wb.sheetnames == ['BK 조합', 'BK 원자재', '거더 조합', '거더 원자재', 'BOM', '계산 설정', '계산 제외 부재', '수량 검증', '발주 비교', '제작 발주 미확정', '승인 후보 기록', '보유 잔재 사용']
-    assert next(row[3] for row in wb['거더 원자재'].iter_rows(min_row=2, values_only=True) if row[1] == '합 계') == 12
+    assert next(row[3] for row in wb['거더 원자재'].iter_rows(min_row=2, values_only=True) if row[1] == '합 계') == 25
     assert sum(row[3] for row in wb['BOM'].iter_rows(min_row=2, values_only=True)) == 48
-    assert all(row[4] > 30 for row in wb['거더 조합'].iter_rows(min_row=2, values_only=True) if isinstance(row[4], (float, int)))
+    assert all(row[4] >= 0 for row in wb['거더 조합'].iter_rows(min_row=2, values_only=True) if isinstance(row[4], (float, int)))
     pdf = client.get(f"/api/results/{plan['job_id']}.pdf")
     assert pdf.status_code == 200
     assert pdf.content.startswith(b'%PDF-')

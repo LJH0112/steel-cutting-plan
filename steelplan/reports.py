@@ -90,10 +90,13 @@ def build_report(plan):
         key = pattern.get('cutting_group',GENERAL), pattern['material'], pattern['spec']
         group = groups.setdefault(key, {'cutting_group':key[0], 'material': key[1], 'spec': key[2],
                                        'material_type': pattern['material_type'], 'patterns': []})
-        p = {'number': number, 'id': pattern['id'], 'stock_length': pattern['stock_length'],
+        order_length = pattern.get('order_length', pattern['stock_length'])
+        p = {'number': number, 'id': pattern['id'], 'stock_length': order_length,
+             'usable_stock_length': pattern['stock_length'],
              'quantity': pattern['bar_count'], 'combined_length': pattern['parts_length'],
              'remnant': pattern['remnant'], 'utilization': rounded(100 * Fraction(units(pattern['parts_length']), units(pattern['stock_length'])), 2),
              'kerf_loss': pattern['kerf_loss'], 'cuts': [], 'uncut': pattern.get('uncut', False),
+             'direct_order': pattern.get('direct_order', False),
              'stock_source':pattern.get('stock_source','new'),'inventory_id':pattern.get('inventory_id'),
              'approval_id':pattern.get('approval_id'),'cutting_group':key[0]}
         pattern_weights = []
@@ -137,7 +140,7 @@ def build_report(plan):
             produced += count
         p['rows'] = list(combination_rows(p))
         if not pattern.get('inventory_id'):
-            weights[(*key, pattern['stock_length'])].append(complete_sum(pattern_weights))
+            weights[(*key, order_length)].append(complete_sum(pattern_weights))
         group_weights[key].append(complete_sum(pattern_weights))
         group['patterns'].append(p)
     if any(queue for queue in pool.values()):
@@ -164,22 +167,25 @@ def build_report(plan):
     for order in plan['orders']:
         partition=order.get('cutting_group',GENERAL)
         mass = complete_sum(weights[(partition,order['material'], order['spec'], order['stock_length'])])
+        usable_stock = units(order.get('usable_stock_length', order['stock_length'])) * order['quantity']
         row = {'kind': 'detail', 'material': order['material'], 'spec': order['spec'],
                'cutting_group':partition,
                'length': order['stock_length'], 'quantity': order['quantity'], 'total_weight': None,
                'combined_length': order['parts_length'], 'combined_weight': rounded(mass),
-               'remnant': order['remnant'], 'utilization': rounded(100 * Fraction(units(order['parts_length']), units(order['total_length'])), 2),
-               'stock_total': order['total_length'], '_mass': mass, 'remarks': ''}
+               'remnant': order['remnant'], 'utilization': rounded(100 * Fraction(units(order['parts_length']), usable_stock), 2),
+               'stock_total': order['total_length'], '_usable_stock': usable_stock, '_mass': mass,
+               'remarks': '직접 발주' if order.get('direct_order') else ''}
         by_spec[(partition,row['material'], row['spec'])].append(row)
 
     def total(details, material, spec, kind):
         stock = sum(units(d['stock_total']) for d in details)
+        usable_stock = sum(d['_usable_stock'] for d in details)
         parts = sum(units(d['combined_length']) for d in details)
         return {'kind': kind, 'material': material, 'spec': spec, 'length': stock / 1000,
                 'quantity': sum(d['quantity'] for d in details), 'total_weight': None,
                 'combined_length': parts / 1000, 'combined_weight': rounded(complete_sum(d['_mass'] for d in details)),
                 'remnant': rounded(sum(Decimal(str(d['remnant'])) for d in details)),
-                'utilization': rounded(100 * Fraction(parts, stock), 2) if stock else 0, 'remarks': ''}
+                'utilization': rounded(100 * Fraction(parts, usable_stock), 2) if usable_stock else 0, 'remarks': ''}
 
     has_bk=any(member_group(i)==BK for i in plan['bom'])
     if has_bk:
@@ -214,15 +220,17 @@ def build_report(plan):
     rows.append(total(details, '전체 합계', '', 'grand_total'))
     for row in [*rows,*[r for rs in material_partitions.values() for r in rs]]:
         row.pop('_mass', None)
+        row.pop('_usable_stock', None)
     for key, group in groups.items():
         bars = sum(p['quantity'] for p in group['patterns'])
         stock = sum(units(p['stock_length']) * p['quantity'] for p in group['patterns'])
+        usable_stock = sum(units(p['usable_stock_length']) * p['quantity'] for p in group['patterns'])
         combined = sum(units(p['combined_length']) * p['quantity'] for p in group['patterns'])
         group['unit_weight'] = None  # Never infer unit mass from a sample PDF or BOM.
         group['total'] = {'number': '합 계', 'stock_length': stock / 1000, 'quantity': bars,
                           'combined_length': combined / 1000,
                           'remnant': sum(units(p['remnant']) * p['quantity'] for p in group['patterns']) / 1000,
-                          'utilization': rounded(100 * Fraction(combined, stock), 2) if stock else 0, 'length': None,
+                          'utilization': rounded(100 * Fraction(combined, usable_stock), 2) if usable_stock else 0, 'length': None,
                           'split_count': None, 'total_quantity': sum(c['total_quantity'] for p in group['patterns'] for c in p['cuts']),
                           'total_weight': rounded(complete_sum(group_weights[key])), 'remarks': ''}
         group['pending_quantity']=sum(i.get('pending_quantity',0) for i in plan['bom']
@@ -284,6 +292,7 @@ def build_report(plan):
         orders=[o for o in plan['orders'] if o.get('cutting_group',GENERAL)==partition]
         stock=sum(units(p['stock_length'])*p['bar_count'] for p in patterns)
         combined=sum(units(p['parts_length'])*p['bar_count'] for p in patterns)
+        cut=sum(units(p['parts_length'])*p['bar_count'] for p in patterns if not (p.get('uncut') or p.get('direct_order')))
         remnant=sum(units(p['remnant'])*p['bar_count'] for p in patterns)
         finished=sum(units(i['length'])*r['planned_quantity'] for i,r in zip(plan['bom'],reconciliation) if r['cutting_group']==partition)
         group_summaries.append({'cutting_group':partition,'label':GROUP_LABELS[partition],
@@ -293,7 +302,8 @@ def build_report(plan):
             'excluded_quantity':sum(r['excluded_quantity'] for r in sources),
             'bar_count':sum(o['quantity'] for o in orders),
             'new_stock_length':sum(o['total_length'] for o in orders),
-            'combined_length':combined/1000,'remnant':remnant/1000,
+            'stock_length':stock/1000,
+            'combined_length':combined/1000,'cut_length':cut/1000,'remnant':remnant/1000,
             'loss_rate':rounded(100*Fraction(stock-finished,stock),2) if stock else 0})
     if sum(r['required_quantity'] for r in group_summaries)!=sum(i['quantity'] for i in plan['bom']):
         raise ValueError('BK 분리 전후 원본 BOM 수량 검증 실패')

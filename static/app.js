@@ -229,6 +229,8 @@ function renderResult() {
   metric('metric-loss', s.loss_rate, '%');
   metric('metric-remnant', s.total_remnant / 1000, 'm');
   metric('metric-pieces', s.piece_count, '개');
+  metric('metric-order-length', s.total_new_stock_length ?? s.total_stock_length, 'mm');
+  metric('metric-cut-length', s.total_cut_length ?? s.total_parts_length, 'mm');
   $('metric-groups').textContent = `${s.group_count}개 재질·규격 그룹`;
   $('metric-time').textContent = `${s.elapsed_seconds}초 소요 · 수량 검증 완료`;
   $('orders-count').textContent = result.orders.filter(o=>(o.cutting_group || 'GENERAL')==='GENERAL').length;
@@ -250,7 +252,12 @@ function renderResult() {
   $('part-mark-details').hidden = !report.part_mark_reconciliation?.length;
   $('part-mark-body').innerHTML = (report.part_mark_reconciliation || []).map(r => `<tr><td>${esc(r.title)}</td><td>${esc(r.material)}</td><td>${esc(r.spec)}</td><td class="numeric">${r.required_quantity}</td><td class="numeric">${r.planned_quantity}</td><td class="numeric">${r.excluded_quantity}</td><td class="numeric">${r.pending_quantity || 0}</td><td>${esc(r.status)}</td></tr>`).join('');
 
-  $('result-settings').textContent = `${Object.entries(result.settings.stock_lengths_by_type).map(([k,v]) => `${k}: ${v.length ? v.map(fmt).join(', ') + 'mm' : '미설정'}`).join(' / ')} · 날 손실 ${fmt(result.settings.kerf)}mm/개 · 잔재 > 30mm (승인 예외 별도) · 총 제품 ${fmt(s.total_parts_length)}mm · 총 날 손실 ${fmt(s.total_kerf_loss)}mm`;
+  const stockLengths = Object.entries(result.settings.stock_lengths_by_type)
+    .map(([kind, lengths]) => `${kind} ${stockLengthLabel(kind, lengths)}`).join(' / ');
+  const hBeamExtra = result.settings.h_beam_extra_length;
+  $('result-settings').textContent = [stockLengths,
+    hBeamExtra == null ? '' : `신규 H빔 사용 가능 길이 = 발주 길이 + ${fmt(hBeamExtra)}mm`,
+    `날 손실 ${fmt(result.settings.kerf)}mm/개`, `총 날 손실 ${fmt(s.total_kerf_loss)}mm`].filter(Boolean).join(' · ');
   $('solver-status').innerHTML = result.statuses.map(r => `<li>${esc(r.material)} / ${esc(r.spec)} — ${esc(r.detail)}</li>`).join('');
   $('excluded-summary').textContent = result.manufacturing ? `원본 ${fmt(s.input_piece_count)}개 = 제작 확정 ${fmt(s.piece_count)}개 + 미확정 ${fmt(s.pending_piece_count)}개. 미확정 부재는 위 목록에 보존했습니다.` : result.excluded.length ? `${result.excluded.length}행 · ${fmt(s.excluded_piece_count)}개 제외 / 입력 ${fmt(s.input_piece_count)}개 = 생산 ${fmt(s.piece_count)}개 + 제외 ${fmt(s.excluded_piece_count)}개.` : '계산 제외 부재 없음';
   $('excluded-body').innerHTML = issueRows(result.excluded);
@@ -278,8 +285,9 @@ function applyReportLayout(table, layout) {
 function combinationGroupHTML(group, columns, hasBK = false) {
   const inventory=group.patterns.filter(p=>p.inventory_id).map(p=>`${p.number}=${p.inventory_id}`).join(' / ');
   const approved=group.patterns.filter(p=>p.approval_id).map(p=>p.number).join(', ');
+  const direct=group.patterns.some(p=>p.direct_order) ? '　 [BOM 길이 직접 발주]' : '';
   const partition=group.cutting_group==='BK' ? '[BK 전용 구역] ' : hasBK ? '[거더·일반 부재] ' : '';
-  const heading = partition+`[재질] ${esc(group.material)}　 [규격] ${esc(group.spec)}　 [단위중량]`+(inventory ? `　 [재고 패턴] ${esc(inventory)}` : '')+(approved ? `　 [승인 패턴] ${approved}` : '')+(group.pending_quantity ? `　 [미확정] ${fmt(group.pending_quantity)}개` : '');
+  const heading = partition+`[재질] ${esc(group.material)}　 [규격] ${esc(group.spec)}　 [단위중량]`+direct+(inventory ? `　 [재고 패턴] ${esc(inventory)}` : '')+(approved ? `　 [승인 패턴] ${approved}` : '')+(group.pending_quantity ? `　 [미확정] ${fmt(group.pending_quantity)}개` : '');
   const bodies = group.patterns.map(pattern => {
     const rows = pattern.rows.map((row, index) => {
       const common = index ? '' : columns.slice(0, 6).map(c => fixedCellHTML(pattern[c.key], c.key, `rowspan="${pattern.rows.length}"`)).join('');
@@ -296,7 +304,7 @@ function renderSplices(result) {
   if (!assemblies.length) { $('splice-results').replaceChildren(); return; }
   const summary = result.splice_summary;
   const status = summary.review_required ? '검토 필요 · 이음 위치·연결 상세 승인 전 제작 확정 아님' : '이음 위치·연결 상세: 사용자 승인 입력됨';
-  $('fabrication-status').textContent = `${status} / 6m 통재 ${summary.whole_stock_bars}본 / 잔재 연결재 ${summary.reused_connectors}개 / 연결재 추가 발주 ${summary.extra_connector_stock_bars}본 / 이음 여유 ${fmt(result.settings.splice_allowance)}mm/이음 (날 손실 별도).`;
+  $('fabrication-status').textContent = `${status} / 통재 ${summary.whole_stock_bars}본 / 잔재 연결재 ${summary.reused_connectors}개 / 연결재 추가 발주 ${summary.extra_connector_stock_bars}본 / 이음 여유 ${fmt(result.settings.splice_allowance)}mm/이음 (날 손실 별도).`;
   $('splice-results').innerHTML = `<h3>이음 제작 검토 · ${esc(status)}</h3><div class="table-scroll"><table class="report-table"><thead><tr><th>원본 행</th><th>부재 번호</th><th>규격</th><th>완성 길이</th><th>수량</th><th>본재 길이</th><th>연결재 길이</th><th>통재 본수/부재</th><th>이음 수/부재</th><th>상태</th></tr></thead><tbody>${assemblies.map(a => `<tr><td>${a.row || ''}</td><td>${esc(a.title)}</td><td>${esc(a.spec)}</td><td>${fmt(a.finished_length)}</td><td>${a.quantity}</td><td>${fmt(a.base_length)}</td><td>${fmt(a.connector_length)}</td><td>${a.whole_bars_per_part}</td><td>${a.joint_count}</td><td>${esc(a.status)}</td></tr>`).join('')}</tbody></table></div>`;
 }
 function selectTab(name) {
@@ -408,7 +416,7 @@ function applyValidation(data) {
   }
   const splices = data.splice_candidates || [];
   $('splice-preview').hidden = !splices.length;
-  $('splice-preview-text').textContent = splices.map(i => `${i.source_row || ''}행 ${i.title || ''} / ${i.spec} / ${fmt(i.length)}mm × ${i.quantity}개`).join(' · ') + ' — 제외하지 않고 6m 통재 본재 + 연결재로 계획합니다. 승인 전 검토 필요.';
+  $('splice-preview-text').textContent = splices.map(i => `${i.source_row || ''}행 ${i.title || ''} / ${i.spec} / ${fmt(i.length)}mm × ${i.quantity}개`).join(' · ') + ' — 통재 본재와 연결재를 확인한 뒤 승인하세요.';
   state.eligibleRows = data.eligible_rows ?? state.items.length - state.issues.length;
   $('exclude-invalid').checked = false;
   $('issues-section').hidden = !state.issues.length;
@@ -438,29 +446,39 @@ async function revalidate() {
     if (version === state.validationVersion) { $('optimize').disabled = true; error(e.message); }
   }
 }
+const directOrderKinds = new Set(['각파이프', 'C형강']);
+function stockLengthLabel(kind, lengths) {
+  if (lengths.length) return lengths.map(fmt).join(' / ') + ' mm';
+  return directOrderKinds.has(kind) ? 'BOM 길이 직접 발주' : '미설정 · 관리자 입력 필요';
+}
 function renderSettings(settings) {
   const entries = Object.entries(settings.stock_lengths_by_type);
-  $('stock-summary').innerHTML = entries.map(([kind, lengths]) => `<div><strong>${esc(kind)}</strong><span>${lengths.length ? lengths.map(fmt).join(' / ') + ' mm' : '미설정 · 관리자 입력 필요'}</span></div>`).join('');
+  $('stock-summary').innerHTML = entries.map(([kind, lengths]) => `<div><strong>${esc(kind)}</strong><span>${esc(stockLengthLabel(kind, lengths))}</span></div>`).join('');
   $('stock-editors').replaceChildren();
+  $('h-beam-extra-length').value = settings.h_beam_extra_length;
   for (const [kind, lengths] of entries) {
     const label = document.createElement('label'); label.className = 'field-label'; label.textContent = kind;
     const input = document.createElement('input'); input.dataset.materialType = kind;
     input.value = lengths.join(', ');
+    input.setAttribute('aria-label', `${kind} 발주 길이`);
     if (kind === 'T바') input.placeholder = '승인된 발주 길이 입력 (기본값 없음)';
-    if (kind === '각파이프') { input.readOnly = true; input.title = '6000mm 고정 · 초과 부재는 이음 제작 검토'; } input.setAttribute('aria-label', `${kind} 발주 길이`);
+    if (directOrderKinds.has(kind)) { input.readOnly = true; input.placeholder = 'BOM 길이 직접 발주'; }
+    if (kind === 'H빔') { input.readOnly = true; input.title = '8000~16000mm, 1000mm 단위'; }
     if (kind === '앵글') { input.readOnly = true; input.title = '10000mm 고정'; }
     label.append(input); $('stock-editors').append(label);
   }
 }
 $('save-settings').addEventListener('click', async () => {
   if (state.working) return;
-  clearError(); busy(true, '자재 종류별 발주 길이를 저장하고 있습니다');
+  const hBeamExtra = $('h-beam-extra-length');
+  if (!hBeamExtra.reportValidity()) return;
+  clearError(); busy(true, '발주 조건을 저장하고 있습니다');
   try {
     const stock_lengths_by_type = {};
     document.querySelectorAll('[data-material-type]').forEach(input => {
       stock_lengths_by_type[input.dataset.materialType] = input.value.split(/[,;\s]+/).filter(Boolean);
     });
-    const saved = await api('/api/settings', {method: 'PUT', headers: {'Content-Type': 'application/json', 'X-Admin-Password': $('admin-password').value}, body: JSON.stringify({stock_lengths_by_type})});
+    const saved = await api('/api/settings', {method: 'PUT', headers: {'Content-Type': 'application/json', 'X-Admin-Password': $('admin-password').value}, body: JSON.stringify({stock_lengths_by_type, h_beam_extra_length: hBeamExtra.value})});
     $('admin-password').value = '';
     renderSettings(saved);
     $('settings-status').textContent = '저장 완료 · 서버를 재시작해도 유지됩니다.';

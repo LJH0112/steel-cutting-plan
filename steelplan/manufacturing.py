@@ -12,7 +12,7 @@ import time
 from collections import Counter, OrderedDict, defaultdict
 from decimal import Decimal
 
-from .materials import classify_material, TS_BOM_MATERIAL_TYPES
+from .materials import classify_material, DIRECT_ORDER_TYPES, TS_BOM_MATERIAL_TYPES
 from .models import BOMItem
 from .optimizer import optimize, units, mm, MIN_REMAINDER
 from .member_groups import member_group, GENERAL
@@ -28,27 +28,29 @@ def _digest(request, settings):
     return hashlib.sha256(json.dumps([data,settings.model_dump(mode='json')],sort_keys=True).encode()).hexdigest()
 
 
-def _lengths(request, settings):
-    limits = [v for v in (request.transport_max_length,request.processing_max_length) if v is not None]
-    ceiling = min(limits) if limits else None
-    return {kind:[s for s in values if ceiling is None or s<=ceiling]
+def _usable_length(kind, length, settings):
+    return length + settings.h_beam_extra_length if kind == 'H빔' else length
+
+
+def _lengths(ceiling, settings):
+    return {kind:[s for s in values if ceiling is None or _usable_length(kind,s,settings)<=ceiling]
             for kind,values in settings.stock_lengths_by_type.items()}
 
 
 def _inventory(request):
     return [r for r in request.remnant_inventory if r.confirmed and r.length>=request.reusable_remnant_min
+            and classify_material(r.spec) not in DIRECT_ORDER_TYPES
             and (request.processing_max_length is None or r.length<=request.processing_max_length)]
 
 
-def _scope(item):
-    kind=classify_material(item.spec)
+def _scope(item, kind):
     return kind is not None and (item.source_format!='ts_bom' or kind in TS_BOM_MATERIAL_TYPES)
 
 
-def _solve(request, items, lengths, *, inventory=(), relaxed=False, objective='total_length', seconds=None):
+def _solve(request, items, lengths, settings, *, inventory=(), relaxed=False, objective='total_length', seconds=None):
     return optimize(request.model_copy(update={'items':items,'objective':objective,
         'time_limit':seconds if seconds is not None else max(1,request.time_limit/2)}),lengths,inventory,
-        minimum_remnant=0 if relaxed else MIN_REMAINDER)
+        minimum_remnant=0 if relaxed else MIN_REMAINDER,h_beam_extra_length=settings.h_beam_extra_length)
 
 
 def _row(item,index):
@@ -99,19 +101,30 @@ def proposals(request, settings):
             return saved
         for saved in reversed(_CACHE.values()):
             if saved['digest']==digest:return saved
-    lengths=_lengths(request,settings)
+    limits=[length for length in (request.transport_max_length,request.processing_max_length) if length is not None]
+    ceiling=min(limits,default=None)
+    lengths=_lengths(ceiling,settings)
+    usable_lengths={kind:[_usable_length(kind,length,settings) for length in nominal] for kind,nominal in lengths.items()}
     items=[i.model_copy(update={'input_index':n}) for n,i in enumerate(request.items)]
     normal=[];relaxed_items=[];reviews=[]
     kerf=units(request.kerf)
     for n,item in enumerate(items):
-        allowed=lengths.get(classify_material(item.spec),[])
+        kind=classify_material(item.spec)
+        allowed=usable_lengths.get(kind,[])
+        minimum_remnant=0 if kind=='H빔' else MIN_REMAINDER
         code=reason=None
-        if not _scope(item):code,reason='OUTSIDE_SCOPE','최적화 대상 외 규격'
-        elif not settings.stock_lengths_by_type.get(classify_material(item.spec)):
+        if not _scope(item,kind):code,reason='OUTSIDE_SCOPE','최적화 대상 외 규격'
+        elif kind in DIRECT_ORDER_TYPES:
+            if ceiling is None or item.length<=ceiling:
+                normal.append(item)
+            else:
+                code,reason='LENGTH_LIMIT','BOM 실길이가 운송·가공 상한을 초과합니다.'
+        elif not settings.stock_lengths_by_type.get(kind):
             code,reason='LENGTH_UNCONFIGURED','자재 발주 길이 미설정'
         elif not allowed:code,reason='LENGTH_LIMIT','운송·가공 상한에 들어오는 발주 길이 없음'
-        elif units(item.length)+kerf+MIN_REMAINDER<=units(max(allowed)):
-            normal.append(item);relaxed_items.append(item)
+        elif (kind=='H빔' and item.length in allowed) or units(item.length)+kerf+minimum_remnant<=units(max(allowed)):
+            normal.append(item)
+            if kind!='H빔':relaxed_items.append(item)
         elif units(item.length)+kerf<=units(max(allowed)):
             relaxed_items.append(item)
             code,reason='SHORT_REMNANT_REVIEW','절단 가능 · 잔재 30mm 이하 승인 필요'
@@ -122,8 +135,8 @@ def proposals(request, settings):
         else:code,reason='CUTTING_ALLOWANCE','날 손실을 확보할 수 없음 · 별도 제작 검토'
         if code:reviews.append({**_row(item,n),'code':code,'reason':reason})
     seconds=max(.1,min(3,request.time_limit/4))
-    baseline=_solve(request,normal,lengths,seconds=seconds)
-    count_first=_solve(request,normal,lengths,objective='bar_count',seconds=seconds)
+    baseline=_solve(request,normal,lengths,settings,seconds=seconds)
+    count_first=_solve(request,normal,lengths,settings,objective='bar_count',seconds=seconds)
     # A time-limited count-first run can discover a better feasible incumbent.
     # Keep it when its actual purchase length wins, without borrowing its proof
     # of a different objective or presenting a worse length-first result.
@@ -132,7 +145,7 @@ def proposals(request, settings):
         baseline['summary']['optimal']=False
         for status in baseline['statuses']:
             status.update(status='FEASIBLE',detail='비교안의 더 짧은 실행 가능 조합 활용 · 총길이 최적해 미확정')
-    relaxed=_solve(request,relaxed_items,lengths,relaxed=True,seconds=seconds)
+    relaxed=_solve(request,relaxed_items,lengths,settings,relaxed=True,seconds=seconds)
     remaining=[i.quantity for i in relaxed_items]
     candidates=[]
     for pattern in relaxed['patterns']:
@@ -147,10 +160,14 @@ def proposals(request, settings):
             'material':pattern['material'],'spec':pattern['spec']})
         candidates[-1]['cutting_group']=pattern.get('cutting_group',GENERAL)
     for n,item in enumerate(items):
-        if not _scope(item):continue
-        shorter=[s for s in lengths.get(classify_material(item.spec),[]) if 0<item.length-s<=100]
+        kind=classify_material(item.spec)
+        if not _scope(item,kind) or kind in DIRECT_ORDER_TYPES:continue
+        allowed=usable_lengths.get(kind,[])
+        if kind=='H빔' and allowed and item.length<=max(allowed):continue
+        shorter=[(order_length,base) for order_length,base in zip(lengths.get(kind,[]),allowed)
+                 if 0<item.length-base<=100]
         if not shorter:continue
-        base=max(shorter);connector=item.length-base+request.splice_allowance
+        order_length,base=max(shorter);connector=item.length-base+request.splice_allowance
         matches=[r for r in request.remnant_inventory if (r.cutting_group,r.material,r.spec)==(member_group(item),item.material,item.spec)
                  and r.length>=request.reusable_remnant_min and units(r.length)>=units(connector)+kerf+MIN_REMAINDER
                  and (request.processing_max_length is None or r.length<=request.processing_max_length)]
@@ -170,6 +187,7 @@ def proposals(request, settings):
                 'inventory_confirmed':stock.confirmed if stock else False,
                 'eligible_for_approval':bool(stock and stock.confirmed and qty),
                 'reason':'이음 위치·연결 상세 승인 필요' if stock and stock.confirmed else '사용 가능한 실재고 미확인 · 확정 발주 반영 불가'})
+            if kind=='H빔':candidates[-1]['order_length']=float(order_length)
     token=secrets.token_hex(32)
     for c in candidates:
         c['id']=hashlib.sha256((token+json.dumps(c,sort_keys=True)).encode()).hexdigest()
@@ -196,26 +214,40 @@ def _summarize(plan, request, confirmed, joint_allowance=0):
     for n,p in enumerate(plan['patterns'],1):
         p['id']=f'CP-{n:03d}'
         q=p['bar_count'];stock=units(p['stock_length']);parts=sum(units(c['length'])*c['quantity'] for c in p['cuts'])
-        loss=0 if p.get('uncut') else units(request.kerf)*sum(c['quantity'] for c in p['cuts'])
+        cut_count=sum(c['quantity'] for c in p['cuts'])
+        direct=p.get('direct_order',False)
+        has_nominal_length='order_length' in p and not p.get('inventory_id')
+        loss=0 if p.get('uncut') or direct else units(request.kerf)*cut_count
         remnant=stock-parts-loss
-        if remnant<0 or (remnant<MIN_REMAINDER and not p.get('approval_id')):
+        if direct and (remnant or cut_count!=1 or p.get('inventory_id')):
+            raise RuntimeError('BOM 실길이 직접 발주 수량·길이 검증 실패')
+        minimum_remnant=0 if direct or has_nominal_length or p.get('approval_id') else MIN_REMAINDER
+        if remnant<minimum_remnant:
             raise RuntimeError('미승인 잔재 예외가 확정 계획에 포함되었습니다.')
         p.update(parts_length=mm(parts),kerf_loss=mm(loss),remnant=mm(remnant),
                  loss_rate=round(100*(stock-parts)/stock,2))
         for field,value in [('stock',stock),('parts',parts),('kerf',loss),('remnant',remnant)]:totals[field]+=value*q
+        if not (p.get('uncut') or direct):
+            totals['cut'] += parts*q
         if p.get('inventory_id'):
             used_inventory[p['inventory_id']]+=q;totals['inventory']+=stock*q
             totals['inventory_used']+=(parts+loss)*q
             for field,value in [('input_length',stock),('used_length',parts+loss),('remnant',remnant)]:
                 inventory_totals[p['inventory_id']][field]+=value*q
             continue
-        key=p.get('cutting_group',GENERAL),p['material'],p['spec'],p['stock_length']
+        order_length=p.get('order_length',p['stock_length'])
+        nominal=units(order_length)
+        totals['new_stock']+=nominal*q
+        key=p.get('cutting_group',GENERAL),p['material'],p['spec'],order_length
         order=orders.setdefault(key,{'cutting_group':key[0],'material':key[1],'spec':key[2],'stock_length':key[3],
             'material_type':classify_material(key[2]),'quantity':0,'total_length':0,'parts_length':0,'kerf_loss':0,'remnant':0})
+        if direct:order['direct_order']=True
+        if has_nominal_length:order['usable_stock_length']=p['stock_length']
         order['quantity']+=q
-        for field,value in [('total_length',stock),('parts_length',parts),('kerf_loss',loss),('remnant',remnant)]:order[field]+=value*q
+        for field,value in [('total_length',nominal),('parts_length',parts),('kerf_loss',loss),('remnant',remnant)]:order[field]+=value*q
     for o in orders.values():
-        o['loss_rate']=round(100*(o['kerf_loss']+o['remnant'])/o['total_length'],2)
+        physical=units(o.get('usable_stock_length',o['stock_length']))*o['quantity']
+        o['loss_rate']=round(100*(o['kerf_loss']+o['remnant'])/physical,2)
         for field in ('total_length','parts_length','kerf_loss','remnant'):o[field]=mm(o[field])
     stock_by_id={r.id:r for r in _inventory(request)}
     if any(k not in stock_by_id or q>stock_by_id[k].quantity for k,q in used_inventory.items()):
@@ -228,8 +260,9 @@ def _summarize(plan, request, confirmed, joint_allowance=0):
         group_count=len({(p.get('cutting_group',GENERAL),p['material'],p['spec']) for p in plan['patterns']}),
         input_piece_count=sum(i.quantity for i in request.items),pending_piece_count=sum(i.quantity for i in request.items)-sum(confirmed.values()),
         excluded_piece_count=0,excluded_rows=0,total_stock_length=mm(totals['stock']),
-        total_new_stock_length=mm(totals['stock']-totals['inventory']),inventory_input_length=mm(totals['inventory']),
-        total_parts_length=mm(totals['parts']),total_kerf_loss=mm(totals['kerf']),total_remnant=mm(totals['remnant']),
+        total_new_stock_length=mm(totals['new_stock']),inventory_input_length=mm(totals['inventory']),
+        total_parts_length=mm(totals['parts']),total_cut_length=mm(totals['cut']),
+        total_kerf_loss=mm(totals['kerf']),total_remnant=mm(totals['remnant']),
         finished_parts_length=mm(finished),total_splice_allowance=mm(joint_allowance),
         loss_rate=round(100*(totals['stock']-finished)/totals['stock'],2) if totals['stock'] else 0,
         net_loss_rate=round(100*(totals['stock']-finished)/totals['stock'],2) if totals['stock'] else 0,
@@ -282,6 +315,7 @@ def plan_manufacturing(request, settings):
                 'cutting_group':member_group(item),
                 'stock_length':c['base_length'],'bar_count':q,'cuts':[{'length':c['base_length'],'quantity':1}],
                 'uncut':True,'stock_source':'new','approval_id':key})
+            if 'order_length' in c:locked[-1]['order_length']=c['order_length']
             components[i]+=2*q
             component_lengths[i]+=(units(c['base_length'])+units(c['connector_length']))*q
             joined.append({**c,'status':'이음 위치·연결 상세 사용자 승인','review_required':False})
@@ -297,7 +331,7 @@ def plan_manufacturing(request, settings):
     if not request.approved_candidate_ids and not inventory:
         plan=copy.deepcopy(saved['baseline'])
     else:
-        plan=_solve(request,solve_items,saved['lengths'],inventory=inventory)
+        plan=_solve(request,solve_items,saved['lengths'],settings,inventory=inventory)
         if not request.approved_candidate_ids:
             if _purchase_score(saved['baseline'])<_purchase_score(plan):
                 plan=copy.deepcopy(saved['baseline'])
@@ -329,7 +363,8 @@ def plan_manufacturing(request, settings):
         _comparison('현장 · 확인 재고/승인 조건 적용',plan,sum(confirmed.values()),total)]
     plan['summary']['elapsed_seconds']=round(time.monotonic()-started,2)
     plan['settings'].update(weight_basis=request.weight_basis,splice_allowance=float(request.splice_allowance),
-        reusable_remnant_min=float(request.reusable_remnant_min),objective='신규 발주 총길이 최소 → 신규 발주 본수 최소')
+        reusable_remnant_min=float(request.reusable_remnant_min),h_beam_extra_length=float(settings.h_beam_extra_length),
+        objective='신규 발주 총길이 최소 → 신규 발주 본수 최소')
     plan['report_metadata']={k:getattr(request,k) for k in ('project_name','project_section','source_filename')}
     plan['report_metadata']['report_date']=request.report_date.isoformat()
     if request.import_audit:plan['import_audit']=request.import_audit.model_dump(mode='json')

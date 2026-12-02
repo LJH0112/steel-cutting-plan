@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationInfo, field_validator, model_validator, computed_field
 
-from .materials import DEFAULT_STOCK_LENGTHS, compact
+from .materials import DEFAULT_STOCK_LENGTHS, DIRECT_ORDER_TYPES, H_BEAM_ORDER_LENGTHS, compact
 from .member_groups import member_group
 
 
@@ -165,25 +165,34 @@ class OptimizeRequest(BaseModel):
 class StockSettings(BaseModel):
     model_config = ConfigDict(extra='forbid')
     stock_lengths_by_type: dict[str, list[Decimal]]
+    h_beam_extra_length: Decimal = Decimal('30')
+
+    @field_validator('h_beam_extra_length', mode='before')
+    @classmethod
+    def validate_h_beam_extra_length(cls, value):
+        return millimeters(value)
 
     @field_validator('stock_lengths_by_type', mode='before')
     @classmethod
     def validate_lengths(cls, value):
-        # Read existing six-kind settings without changing any saved lengths.
+        # Older settings may not have a T-bar entry or an H-beam allowance.
         if isinstance(value, dict) and set(value) == set(DEFAULT_STOCK_LENGTHS) - {'T바'}:
             value = {**value, 'T바': []}
         if not isinstance(value, dict) or set(value) != set(DEFAULT_STOCK_LENGTHS):
-            raise ValueError('7개 자재 종류의 발주 길이를 모두 지정해 주세요. T바는 미설정([])을 허용합니다.')
+            raise ValueError('7개 자재 종류의 발주 조건을 지정해 주세요.')
         result = {}
         for name, lengths in value.items():
-            if not isinstance(lengths, list) or not (0 if name == 'T바' else 1) <= len(lengths) <= 20:
-                raise ValueError(f'{name}: 발주 길이는 1~20개까지 지정할 수 있습니다. T바만 미설정을 허용합니다.')
+            if not isinstance(lengths, list) or len(lengths) > 20:
+                raise ValueError(f'{name}: 발주 길이 목록은 최대 20개까지 지정할 수 있습니다.')
+            if name in DIRECT_ORDER_TYPES:
+                result[name] = []  # Retire previously saved fixed lengths for direct orders.
+                continue
+            if not lengths and name != 'T바':
+                raise ValueError(f'{name}: 발주 길이를 한 개 이상 지정해 주세요.')
             parsed = sorted({millimeters(length) for length in lengths})
             if any(length <= 30 for length in parsed):
                 raise ValueError(f'{name}: 발주 길이는 30mm보다 커야 합니다.')
-            result[name] = parsed
-        if result['각파이프'] != [Decimal('6000')]:
-            raise ValueError('각파이프 발주 길이는 6000mm 고정입니다. 긴 부재는 이음 제작 검토 대상으로 처리합니다.')
+            result[name] = [Decimal(length) for length in H_BEAM_ORDER_LENGTHS] if name == 'H빔' else parsed
         if result['앵글'] != [Decimal('10000')]:
             raise ValueError('앵글 발주 길이는 10000mm 고정입니다.')
         return result

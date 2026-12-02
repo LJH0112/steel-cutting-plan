@@ -1,13 +1,10 @@
 """Angles use the existing TS import, engine, trace and reference report forms."""
 import io
-import os
 import shutil
 import subprocess
 from collections import Counter
-from pathlib import Path
 
 import pytest
-import xlrd
 from fastapi.testclient import TestClient
 from openpyxl import Workbook, load_workbook
 
@@ -139,15 +136,9 @@ def test_angle_api_workflow_includes_both_reference_forms():
         assert client.get(f"/api/results/{result['job_id']}.{fmt}").status_code==200
 
 
-@pytest.mark.skipif(not os.environ.get('STEELPLAN_REAL_BOM'),reason='Local customer BOM is not committed.')
-def test_actual_bom_angle_counts_match_original_ts_rows():
-    data=Path(os.environ['STEELPLAN_REAL_BOM']).read_bytes()
-    book=xlrd.open_workbook(file_contents=data,on_demand=True);ws=book.sheet_by_name('TS BOM LIST')
-    original={}
-    for row in range(5,ws.nrows):
-        if str(ws.cell_value(row,2)).strip().upper().startswith('L') and str(ws.cell_value(row,1)).strip():
-            original[row+1]=int(ws.cell_value(row,4))
-    book.release_resources()
+def test_actual_bom_angle_counts_match_original_ts_rows(customer_bom):
+    _, data, source = customer_bom
+    original = {row: item['quantity'] for row, item in source.items() if classify_material(item['spec']) == '앵글'}
     parsed=parse(data)
     angles={i['source_row']:i['quantity'] for i in parsed['items'] if classify_material(i['spec'])=='앵글'}
     assert angles==original
