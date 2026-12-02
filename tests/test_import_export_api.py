@@ -60,23 +60,58 @@ def test_detected_header_mapping_and_fractional_length():
 
 @pytest.mark.parametrize('path', ['/api/inspect', '/api/headers', '/api/preview'])
 def test_xlsx_without_ts_bom_list_reports_missing_sheet(path):
-    data = excel([['Grade', 'Section', 'Length (mm)', 'Qty'], ['SS275', 'H-300', 2000, 3]], title='TS ASSEM LIST')
-    response = client.post(path, files={'file': ('bom.xlsx', data)}, data={
+    wb = Workbook()
+    wb.active.title = 'TS ASSEM LIST'
+    wb.create_sheet('  TS BOM LIST Archive  ').append(TS_HEADERS)
+    response = client.post(path, files={'file': ('bom.xlsx', workbook_bytes(wb))}, data={
         'sheet': 'TS ASSEM LIST', 'header_row': 1, 'mapping': json.dumps(TS_MAPPING),
     })
     assert response.status_code == 400
-    assert response.json()['detail'] == '엑셀 파일에 TS BOM LIST 시트가 반드시 있어야 합니다.'
+    detail = response.json()['detail']
+    assert '엑셀 파일에 TS BOM LIST 시트가 반드시 있어야 합니다.' in detail
+    assert '일치하는 시트를 찾지 못했습니다.' in detail
+    assert '감지한 시트 (2개)' in detail
+    assert all(repr(name) in detail for name in wb.sheetnames)
 
 
-def test_xlsx_finds_ts_bom_list_after_30_sheets_and_excludes_other_rows():
+@pytest.mark.parametrize('path', ['/api/inspect', '/api/headers', '/api/preview'])
+def test_xlsx_reports_ambiguous_normalized_sheet_names(path):
+    wb = Workbook()
+    wb.active.title = 'TS BOM LIST'
+    wb.active.append(TS_HEADERS)
+    wb.create_sheet('  ts  bom list ').append(TS_HEADERS)
+    wb.create_sheet('Notes')
+    response = client.post(path, files={'file': ('bom.xlsx', workbook_bytes(wb))}, data={
+        'sheet': 'TS BOM LIST', 'header_row': 1, 'mapping': json.dumps(TS_MAPPING),
+    })
+    assert response.status_code == 400
+    detail = response.json()['detail']
+    assert '여러 시트가 일치' in detail
+    assert all(repr(name) in detail for name in wb.sheetnames)
+
+
+def test_xlsx_reports_original_names_if_target_sheet_headers_are_missing():
+    wb = Workbook()
+    wb.active.title = 'TS ASSEM LIST'
+    wb.active.append(TS_HEADERS)
+    wb.create_sheet('TS\u00a0BO\u200bM LIST').append(['Tekla BOM'])
+    response = client.post('/api/inspect', files={'file': ('bom.xlsx', workbook_bytes(wb))})
+    assert response.status_code == 400
+    detail = response.json()['detail']
+    assert '헤더' in detail
+    assert all(repr(name) in detail for name in wb.sheetnames)
+
+
+@pytest.mark.parametrize('sheet_name', ['TS BOM LIST', '  ts  bom   list ', '\u200bTS\u00a0BO\u200bM  LIST\u3000'])
+def test_xlsx_finds_ts_bom_list_after_30_sheets_and_excludes_other_rows(sheet_name):
     wb = Workbook()
     decoy = wb.active
-    decoy.title = 'TS ASSEM LIST'
+    decoy.title = '  TS ASSEM LIST '
     decoy.append(TS_HEADERS)
     decoy.append(['SS275', 'H-300', 2000, 99, 'DECOY'])
     for index in range(30):
         wb.create_sheet(f'Notes {index + 1}')
-    bom = wb.create_sheet('TS BOM LIST')
+    bom = wb.create_sheet(sheet_name)
     bom.append(TS_HEADERS)
     bom.append(['SS275', 'H-300', 2000, 2, 'G1'])
     trailing = wb.create_sheet('BOM')
@@ -89,14 +124,50 @@ def test_xlsx_finds_ts_bom_list_after_30_sheets_and_excludes_other_rows():
     inspected = response.json()
     assert inspected['suggested_sheet'] == 'TS BOM LIST'
     assert [sheet['name'] for sheet in inspected['sheets']] == ['TS BOM LIST']
-    assert inspected['excluded_sheets'] == [name for name in wb.sheetnames if name != 'TS BOM LIST']
+    excluded = [name for name in wb.sheetnames if name != sheet_name]
+    assert inspected['excluded_sheets'] == excluded
 
     sheet = inspected['sheets'][0]
     response = client.post('/api/preview', files=files, data={
         'sheet': sheet['name'], 'header_row': sheet['header_row'], 'mapping': json.dumps(sheet['mapping']),
     })
     assert response.status_code == 200
-    assert [(row['title'], row['quantity']) for row in response.json()['items']] == [('G1', 2)]
+    parsed = response.json()
+    assert [(row['source_sheet'], row['title'], row['quantity']) for row in parsed['items']] == [('TS BOM LIST', 'G1', 2)]
+    assert [row['sheet'] for row in parsed['import_audit']['exclusions']] == excluded
+
+
+@pytest.mark.parametrize(('length_header', 'quantity_header'), [('Length', 'Qty'), ('Length(mm)', "Q'ty")])
+def test_xlsx_prefers_the_standard_fifth_row_and_skips_assembly_summaries(length_header, quantity_header):
+    data = excel([
+        ['Tekla BOM'], TS_HEADERS, ['Project information'], [],
+        ['Ass Mark', 'Part Mark', 'Profile', length_header, quantity_header, 'Unit', 'Grade'],
+        ['G1', 'MEMBER-1', 'H300*300*10*15', 2000, 3, 'EA', 'SS275'],
+        ['B1', None, 'H300*300*10*15', 5000, 99, 'EA', None],
+        ['B1', 'WBK1', 'H300*300*10*15', 2000, 2, 'EA', 'SS275'],
+    ], title=' ts bom list ')
+    files = {'file': ('bom.xlsx', data)}
+    response = client.post('/api/inspect', files=files)
+    assert response.status_code == 200
+    sheet, = response.json()['sheets']
+    assert sheet['header_row'] == 5
+    assert sheet['mapping'] == {'material': 6, 'spec': 2, 'length': 3, 'quantity': 4}
+    headers = client.post('/api/headers', files=files, data={'sheet': sheet['name'], 'header_row': 5})
+    assert headers.status_code == 200
+    assert headers.json()['source_columns']['assembly_mark'] == 0
+    assert headers.json()['source_columns']['title'] == 1
+    response = client.post('/api/preview', files=files, data={
+        'sheet': sheet['name'], 'header_row': 5, 'mapping': json.dumps(sheet['mapping']),
+    })
+    assert response.status_code == 200
+    parsed = response.json()
+    assert [(row['source_row'], row['title'], row['quantity'], row['cutting_group']) for row in parsed['items']] == [
+        (6, 'MEMBER-1', 3, 'GENERAL'), (8, 'WBK1', 2, 'BK'),
+    ]
+    exclusion, = parsed['import_audit']['exclusions']
+    assert (exclusion['sheet'], exclusion['row'], exclusion['assembly_mark'], exclusion['code']) == (
+        'TS BOM LIST', 7, 'B1', 'ASSEMBLY_SUMMARY',
+    )
 
 
 def test_entire_workflow_sample_import_optimize_exports():

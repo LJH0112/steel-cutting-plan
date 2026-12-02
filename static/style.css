@@ -23,3 +23,5 @@
 .fixed-report .section_header td,.fixed-report .group_total td{background:#ffff00;color:#000;border-top:.6px solid #000;border-bottom:.6px solid #000}.fixed-report .section_header td{text-align:left}
 
 .tabs{overflow-x:auto}.tabs .tab{flex-shrink:0;white-space:nowrap}
+
+.alert{white-space:pre-wrap;overflow-wrap:anywhere}

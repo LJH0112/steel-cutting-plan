@@ -52,7 +52,17 @@ def configured_plan(parsed):
     return plan_by_material(request, config)
 
 
-def test_xls_only_reads_ts_bom_and_locks_real_columns(monkeypatch):
+def xls_with_renamed_sheet(original, renamed):
+    # Equal-length substitutions preserve BIFF sheet metadata and offsets.
+    assert len(original) == len(renamed)
+    data = SAMPLE.read_bytes()
+    for encoding in ('utf-16le', 'ascii'):
+        data = data.replace(original.encode(encoding), renamed.encode(encoding))
+    return data
+
+
+@pytest.mark.parametrize('sheet_name', ['TS BOM LIST', 'ts bom list'])
+def test_xls_only_reads_ts_bom_and_locks_real_columns(monkeypatch, sheet_name):
     seen = []
     original = xlrd.book.Book.sheet_by_name
 
@@ -61,7 +71,7 @@ def test_xls_only_reads_ts_bom_and_locks_real_columns(monkeypatch):
         return original(book, name)
 
     monkeypatch.setattr(xlrd.book.Book, 'sheet_by_name', trace)
-    data = SAMPLE.read_bytes()
+    data = xls_with_renamed_sheet('TS BOM LIST', sheet_name)
     info = inspect_bom(data)
     assert [s['name'] for s in info['sheets']] == ['TS BOM LIST']
     assert info['excluded_sheets'] == ['TS ASSEM LIST']
@@ -71,7 +81,8 @@ def test_xls_only_reads_ts_bom_and_locks_real_columns(monkeypatch):
     assert sheet['source_columns']['title'] == 1 and sheet['source_columns']['assembly_mark'] == 0
     parsed = parse_bom(data, 'TS BOM LIST', 5, sheet['mapping'])
     assert parsed['errors'] == []
-    assert set(seen) == {'TS BOM LIST'}
+    assert {item['source_sheet'] for item in parsed['items']} == {'TS BOM LIST'}
+    assert set(seen) == {sheet_name}
     with pytest.raises(ValueError, match='실제 헤더'):
         read_headers(data, 'TS ASSEM LIST', 5)
     with pytest.raises(ValueError, match='매핑은 변경'):
@@ -173,6 +184,8 @@ def test_target_rows_with_bad_values_block_entire_import(change):
     data=ts_xlsx([['B1',values['title'],'H200*100*5.5*8',values['length'],values['quantity'],'',values['material'],'','','']])
     result=parse_bom(data,'TS BOM LIST',1,{'material':6,'spec':2,'length':3,'quantity':4})
     assert result['items']==[] and result['errors']
+    if 'title' in change:
+        assert 'Part Mark' in result['errors'][0]['message']
 
 
 def test_internal_spaces_not_rewritten_and_no_duplicate_header_guessing():
@@ -196,13 +209,11 @@ def test_all_out_of_scope_rows_still_have_visible_exclusions():
 
 
 def test_xls_missing_ts_bom_does_not_fall_back_to_another_sheet():
-    # Replace both UTF-16LE occurrences of the equal-length sheet name in BIFF
-    # metadata and content, without introducing another XLS writer dependency.
-    data=SAMPLE.read_bytes().replace('TS BOM LIST'.encode('utf-16le'),'XX BOM LIST'.encode('utf-16le'))
-    # xlwt stores this ASCII name as BIFF compressed Unicode.
-    data=data.replace(b'TS BOM LIST',b'XX BOM LIST')
-    with pytest.raises(ValueError, match='반드시'):
+    data = xls_with_renamed_sheet('TS BOM LIST', 'XX BOM LIST')
+    with pytest.raises(ValueError, match='반드시') as error:
         inspect_bom(data)
+    assert repr('XX BOM LIST') in str(error.value)
+    assert repr('TS ASSEM LIST') in str(error.value)
 
 
 @pytest.mark.skipif(not os.environ.get('STEELPLAN_REAL_BOM'), reason='Set STEELPLAN_REAL_BOM to a local customer XLS; never commit it.')
