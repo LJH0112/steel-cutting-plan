@@ -26,7 +26,7 @@ def legacy_request(**kwargs):
 
 
 client = TestClient(app)
-HEADERS = ['ITEM', 'TITLE', 'MATL', 'DESCRIPTION', 'LENGTH', 'QTY', 'WEIGHT.KG', 'PAINT.M']
+HEADERS = ['Ass Mark', 'Part Mark', 'PROFILE', 'Length(mm)', "Q'ty", 'Grade', 'Weight(Kg)', 'Area(m²)']
 
 
 @pytest.fixture(autouse=True)
@@ -38,13 +38,14 @@ def isolated_settings(tmp_path, monkeypatch):
 def actual_bom(rows, extra_sheet=False):
     wb = Workbook()
     ws = wb.active
-    ws.title = 'TS ASSEM LIST'
+    ws.title = 'TS BOM LIST'
     ws.append(HEADERS)
     for row in rows:
         ws.append(row)
     if extra_sheet:
         other = wb.create_sheet('Other', 0)
-        other.append(['재질', '규격', '길이', '수량'])
+        other.append(HEADERS)
+        other.append(['G-99', 'OTHER-01', 'H300*300*10*15', 3500, 15, 'SS275'])
     buffer = io.BytesIO()
     wb.save(buffer)
     return buffer.getvalue()
@@ -77,24 +78,25 @@ def test_exact_default_lengths():
 
 
 def test_actual_bom_mapping_whitespace_metadata_and_total():
-    data = actual_bom([[' COLUMN ', ' B-001 ', ' SS 275 ', ' H 300 * 300 * 10 * 15 ', ' 3500 ', ' 2 ', 10.5, 2.3],
-                       [None] * 8, ['TOTAL', None, None, None, None, 2, 21, 4.6]], extra_sheet=True)
+    data = actual_bom([[' G-01 ', ' B-001 ', ' H 300 * 300 * 10 * 15 ', ' 3500 ', ' 2 ', ' SS 275 ', 10.5, 2.3],
+                       [None] * 8, ['TOTAL', None, None, None, 2, None, 21, 4.6]], extra_sheet=True)
     inspected = inspect_bom(data)
-    assert inspected['suggested_sheet'] == 'TS ASSEM LIST'
-    s = next(s for s in inspected['sheets'] if s['name'] == 'TS ASSEM LIST')
+    assert inspected['suggested_sheet'] == 'TS BOM LIST'
+    assert inspected['excluded_sheets'] == ['Other']
+    s, = inspected['sheets']
     assert s['header_row'] == 1
-    assert s['mapping'] == {'material': 2, 'spec': 3, 'length': 4, 'quantity': 5}
+    assert s['mapping'] == {'material': 5, 'spec': 2, 'length': 3, 'quantity': 4}
     parsed = parse_bom(data, s['name'], 1, s['mapping'])
     assert parsed['errors'] == []
-    assert parsed['skipped_rows'] == [{'row': 4, 'reason': '마지막 합계 행'}]
-    part = parsed['items'][0]
+    assert [(e['sheet'], e['row'], e['code']) for e in parsed['import_audit']['exclusions']] == [
+        ('Other', None, 'SHEET_NOT_SELECTED'), ('TS BOM LIST', 4, 'SUBTOTAL')]
+    part, = parsed['items']
     assert part['source_row'] == 2
     assert part['title'] == 'B-001'
-    assert part['item_class'] == 'COLUMN'
-    assert part['material'] == 'SS275'
-    assert part['spec'] == 'H300*300*10*15'
+    assert part['assembly_mark'] == 'G-01'
+    assert part['material'] == 'SS 275'
+    assert part['spec'] == 'H 300 * 300 * 10 * 15'
     assert part['weight'] == '10.5' and part['paint_area'] == '2.3'
-    assert len(parsed['items']) == 1
     response = client.post('/api/preview', files={'file': ('ts.xlsx', data)}, data={
         'sheet': s['name'], 'header_row': 1, 'mapping': json.dumps(s['mapping'])})
     assert response.status_code == 200
@@ -103,30 +105,32 @@ def test_actual_bom_mapping_whitespace_metadata_and_total():
 
 
 def test_real_part_named_total_is_not_omitted():
-    data = actual_bom([['TOTAL', 'TOTAL', 'SS275', 'P100*100*4', 2000, 1]])
+    data = actual_bom([['TOTAL', 'TOTAL', 'L65*65*5', 2000, 1, 'SS275']])
     s = inspect_bom(data)['sheets'][0]
     parsed = parse_bom(data, s['name'], 1, s['mapping'])
-    assert len(parsed['items']) == 1 and parsed['skipped_rows'] == []
+    assert len(parsed['items']) == 1 and parsed['import_audit']['exclusions'] == []
 
 
 def test_numeric_cell_spaces_and_spaced_total_are_cleaned():
-    data = actual_bom([['PIPE', 'P-01', 'SS275', 'P100*100*4', ' 2 900 ', ' 2 ', 10, 1],
-                       [' TOTAL ', '', ' ', ' ', ' ', 2, 10, 1]])
+    data = actual_bom([['G-01', 'L-01', 'L65*65*5', ' 2 900 ', ' 2 ', 'SS275', 10, 1],
+                       [' TOTAL ', '', ' ', ' ', 2, ' ', 10, 1]])
     s = inspect_bom(data)['sheets'][0]
     parsed = parse_bom(data, s['name'], 1, s['mapping'])
     assert parsed['errors'] == []
     assert parsed['items'][0]['length'] == '2900'
-    assert parsed['skipped_rows'][0]['row'] == 3
+    assert parsed['items'][0]['quantity'] == 2
+    assert parsed['import_audit']['exclusions'][0]['row'] == 3
+    assert parsed['import_audit']['exclusions'][0]['code'] == 'SUBTOTAL'
 
 
 def test_rows_beyond_read_limit_are_not_silently_ignored():
-    wb = Workbook(); ws = wb.active; ws.title = 'TS ASSEM LIST'
+    wb = Workbook(); ws = wb.active; ws.title = 'TS BOM LIST'
     ws.append(HEADERS)
-    ws.append(['PIPE', 'P-01', 'SS275', 'P100*100*4', 2900, 1])
+    ws.append(['G-01', 'L-01', 'L65*65*5', 2900, 1, 'SS275'])
     ws.cell(12000, 1, 'DO NOT DROP')
     buffer = io.BytesIO(); wb.save(buffer)
     with pytest.raises(ValueError, match='10,000행'):
-        parse_bom(buffer.getvalue(), ws.title, 1, {'material': 2, 'spec': 3, 'length': 4, 'quantity': 5})
+        parse_bom(buffer.getvalue(), ws.title, 1, {'material': 5, 'spec': 2, 'length': 3, 'quantity': 4})
 
 
 def test_type_allowed_lengths_and_material_spec_isolation():
@@ -228,22 +232,25 @@ def test_global_lengths_cannot_override_per_type():
 
 
 def test_preview_overflow_not_dropped_and_unsupported_not_guessed():
-    data = actual_bom([['PIPE', 'A-1', 'SS275', 'P100*100*4', 6184, 2],
-                       ['PIPE', 'A-2', 'SS275', 'P100*100*4', 2900, 1],
-                       ['PLATE', 'A-3', 'SS275', 'PLT12', 2000, 1], ['합계', None, None, None, None, 4]])
+    data = actual_bom([['G-01', 'A-1', 'C150*75*20*3.2', 10184, 2, 'SS275'],
+                       ['G-01', 'A-2', 'C150*75*20*3.2', 2900, 1, 'SS275'],
+                       ['G-01', 'A-3', 'PLT12', 2000, 1, 'SS275'], ['TOTAL', None, None, None, 4]])
     s = inspect_bom(data)['sheets'][0]
     response = client.post('/api/preview', files={'file': ('ts.xlsx', data)}, data={
         'sheet': s['name'], 'header_row': 1, 'mapping': json.dumps(s['mapping']), 'enable_splice_planning': 'false', 'planning_mode':'legacy'})
     parsed = response.json()
     assert response.status_code == 200
-    assert len(parsed['items']) == 3
-    assert [e['row'] for e in parsed['issues']] == [2, 4]
-    assert [e['code'] for e in parsed['issues']] == ['STOCK_LENGTH_EXCEEDED', 'UNSUPPORTED_MATERIAL']
+    assert len(parsed['items']) == 2
+    assert [(e['row'], e['code']) for e in parsed['issues']] == [(2, 'STOCK_LENGTH_EXCEEDED')]
+    assert [(e['row'], e['code']) for e in parsed['import_audit']['exclusions']] == [
+        (4, 'OUTSIDE_PROFILE_SCOPE'), (5, 'SUBTOTAL')]
     assert parsed['eligible_rows'] == 1
-    result = client.post('/api/optimize', json={'planning_mode':'legacy','objective':'bar_count','items': parsed['items'], 'exclude_invalid': True, 'enable_splice_planning': False,
+    result = client.post('/api/optimize', json={'planning_mode': 'legacy', 'objective': 'bar_count',
+                                              'items': parsed['items'], 'import_audit': parsed['import_audit'],
+                                              'exclude_invalid': True, 'enable_splice_planning': False,
                                               'exclusion_token': parsed['exclusion_token']})
     assert result.status_code == 200
-    assert result.json()['summary']['excluded_piece_count'] == 3
+    assert result.json()['summary']['excluded_piece_count'] == 2
 
 
 def test_local_settings_without_password_and_cross_site_blocked():

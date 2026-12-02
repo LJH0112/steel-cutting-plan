@@ -9,22 +9,28 @@ from app import RESULTS, app
 from steelplan.bom import inspect_bom, parse_bom
 
 client = TestClient(app)
+TS_HEADERS = ['Grade', 'PROFILE', 'Length(mm)', "Q'ty", 'Part Mark']
+TS_MAPPING = {'material': 0, 'spec': 1, 'length': 2, 'quantity': 3}
 
 
-def excel(rows, title='BOM'):
-    wb = Workbook()
-    ws = wb.active
-    ws.title = title
-    for row in rows:
-        ws.append(row)
+def workbook_bytes(wb):
     stream = io.BytesIO()
     wb.save(stream)
     return stream.getvalue()
 
 
-def test_english_headers_offset_and_invalid_rows_not_silently_dropped():
-    data = excel([['PROJECT BOM'], [], ['Grade', 'Section', 'Length (mm)', 'Qty'], ['SS275', 'H-300', 2000, 3],
-                  ['SS275', 'H-300', 1500, 1.5]])
+def excel(rows, title='TS BOM LIST'):
+    wb = Workbook()
+    ws = wb.active
+    ws.title = title
+    for row in rows:
+        ws.append(row)
+    return workbook_bytes(wb)
+
+
+def test_offset_headers_and_invalid_rows_not_silently_dropped():
+    data = excel([['PROJECT BOM'], [], TS_HEADERS, ['SS275', 'H-300', 2000, 3, 'G1'],
+                  ['SS275', 'H-300', 1500, 1.5, 'G2']])
     s = inspect_bom(data)['sheets'][0]
     assert s['header_row'] == 3
     assert len(s['mapping']) == 4
@@ -35,19 +41,62 @@ def test_english_headers_offset_and_invalid_rows_not_silently_dropped():
 
 @pytest.mark.parametrize('qty', ['1e999999999', 0, -3, True, 'abc'])
 def test_bad_quantities(qty):
-    data = excel([['재질', '규격', '길이', '수량'], ['A', 'B', 2000, qty]])
-    assert parse_bom(data, 'BOM', 1, {'material': 0, 'spec': 1, 'length': 2, 'quantity': 3})['errors']
+    data = excel([TS_HEADERS, ['SS275', 'H-300', 2000, qty, 'G1']])
+    assert parse_bom(data, 'TS BOM LIST', 1, TS_MAPPING)['errors']
 
 
-def test_custom_headers_manual_mapping():
-    data = excel([['meta'], ['mat_code', 'profile_code', 'cut_mm', 'amount'], ['A', 'B', '2,000.125', '2']])
-    result = client.post('/api/headers', files={'file': ('bom.xlsx', data)}, data={'sheet': 'BOM', 'header_row': 2})
+def test_detected_header_mapping_and_fractional_length():
+    data = excel([['meta'], TS_HEADERS, ['SS275', 'H-300', '2,000.125', '2', 'G1']])
+    result = client.post('/api/headers', files={'file': ('bom.xlsx', data)},
+                         data={'sheet': 'TS BOM LIST', 'header_row': 2})
     assert result.status_code == 200
-    parsed = parse_bom(data, 'BOM', 2, {'material': 0, 'spec': 1, 'length': 2, 'quantity': 3})
+    assert result.json()['mapping'] == TS_MAPPING
+    parsed = parse_bom(data, 'TS BOM LIST', 2, TS_MAPPING)
     assert parsed['items'][0]['length'] == '2000.125'
     assert parsed['items'][0]['quantity'] == 2
     with pytest.raises(ValueError):
-        parse_bom(data, 'BOM', 2, {'material': 0, 'spec': 0, 'length': 2, 'quantity': 3})
+        parse_bom(data, 'TS BOM LIST', 2, {**TS_MAPPING, 'spec': 0})
+
+
+@pytest.mark.parametrize('path', ['/api/inspect', '/api/headers', '/api/preview'])
+def test_xlsx_without_ts_bom_list_reports_missing_sheet(path):
+    data = excel([['Grade', 'Section', 'Length (mm)', 'Qty'], ['SS275', 'H-300', 2000, 3]], title='TS ASSEM LIST')
+    response = client.post(path, files={'file': ('bom.xlsx', data)}, data={
+        'sheet': 'TS ASSEM LIST', 'header_row': 1, 'mapping': json.dumps(TS_MAPPING),
+    })
+    assert response.status_code == 400
+    assert response.json()['detail'] == '엑셀 파일에 TS BOM LIST 시트가 반드시 있어야 합니다.'
+
+
+def test_xlsx_finds_ts_bom_list_after_30_sheets_and_excludes_other_rows():
+    wb = Workbook()
+    decoy = wb.active
+    decoy.title = 'TS ASSEM LIST'
+    decoy.append(TS_HEADERS)
+    decoy.append(['SS275', 'H-300', 2000, 99, 'DECOY'])
+    for index in range(30):
+        wb.create_sheet(f'Notes {index + 1}')
+    bom = wb.create_sheet('TS BOM LIST')
+    bom.append(TS_HEADERS)
+    bom.append(['SS275', 'H-300', 2000, 2, 'G1'])
+    trailing = wb.create_sheet('BOM')
+    trailing.append(TS_HEADERS)
+    trailing.append(['SS275', 'H-300', 2000, 99, 'OTHER'])
+    files = {'file': ('bom.xlsx', workbook_bytes(wb))}
+
+    response = client.post('/api/inspect', files=files)
+    assert response.status_code == 200
+    inspected = response.json()
+    assert inspected['suggested_sheet'] == 'TS BOM LIST'
+    assert [sheet['name'] for sheet in inspected['sheets']] == ['TS BOM LIST']
+    assert inspected['excluded_sheets'] == [name for name in wb.sheetnames if name != 'TS BOM LIST']
+
+    sheet = inspected['sheets'][0]
+    response = client.post('/api/preview', files=files, data={
+        'sheet': sheet['name'], 'header_row': sheet['header_row'], 'mapping': json.dumps(sheet['mapping']),
+    })
+    assert response.status_code == 200
+    assert [(row['title'], row['quantity']) for row in response.json()['items']] == [('G1', 2)]
 
 
 def test_entire_workflow_sample_import_optimize_exports():

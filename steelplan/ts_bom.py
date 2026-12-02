@@ -26,6 +26,8 @@ def normalized(value):
 
 
 def header_info(wb):
+    if SHEET not in wb.sheetnames:
+        raise ValueError(f'엑셀 파일에 {SHEET} 시트가 반드시 있어야 합니다.')
     ws = wb[SHEET]
     for index, row in enumerate(ws.iter_rows(max_row=30, max_col=100, values_only=True), 1):
         names = [normalized(c) for c in row]

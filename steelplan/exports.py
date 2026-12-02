@@ -14,6 +14,7 @@ from reportlab.pdfbase.ttfonts import TTFont
 from .reports import (MATERIAL_COLUMNS, COMBINATION_COLUMNS, MATERIAL_WIDTHS, COMBINATION_WIDTHS,
                       REPORT_ROW_HEIGHT, REPORT_HEADER_HEIGHT, REPORT_FONT_SIZE, REPORT_PAGE_MARGIN,
                       build_report, combination_rows)
+from .ts_bom import SHEET
 
 ROOT = Path(__file__).resolve().parent.parent
 FONT = 'NanumGothic'
@@ -356,14 +357,20 @@ def export_pdf_zip(plan,paper_size='A4',orientation='portrait'):
 def sample_xlsx():
     wb = Workbook()
     ws = wb.active
-    ws.title = 'BOM'
-    ws.append(['재질', '규격', '길이 (mm)', '수량'])
-    for row in [('SS275', 'H-300×300×10×15', 3500, 6), ('SS275', 'H-300×300×10×15', 2400, 8),
-                ('SS275', 'H-300×300×10×15', 1800, 6), ('SM355', 'H-400×200×8×13', 4200, 4),
-                ('SM355', 'H-400×200×8×13', 2700, 6), ('SS275', 'C-200×80×7.5×11', 2900, 8),
-                ('SS275', 'C-200×80×7.5×11', 1500, 10)]:
+    ws.title = SHEET
+    ws.append(['Grade', 'PROFILE', 'Length(mm)', "Q'ty", 'Part Mark'])
+    rows = [
+        ('SS275', 'H-300×300×10×15', 3500, 6, 'G1'),
+        ('SS275', 'H-300×300×10×15', 2400, 8, 'G2'),
+        ('SS275', 'H-300×300×10×15', 1800, 6, 'G3'),
+        ('SM355', 'H-400×200×8×13', 4200, 4, 'G4'),
+        ('SM355', 'H-400×200×8×13', 2700, 6, 'G5'),
+        ('SS275', 'C-200×80×7.5×11', 2900, 8, 'G6'),
+        ('SS275', 'C-200×80×7.5×11', 1500, 10, 'G7'),
+    ]
+    for row in rows:
         ws.append(row)
-    for col, width in [('A', 20), ('B', 32), ('C', 20), ('D', 15)]:
+    for col, width in [('A', 20), ('B', 32), ('C', 20), ('D', 15), ('E', 15)]:
         ws.column_dimensions[col].width = width
     ws.freeze_panes = 'A2'
     output = io.BytesIO()

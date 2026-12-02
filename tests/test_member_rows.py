@@ -13,7 +13,7 @@ from steelplan.exports import export_pdf, export_xlsx
 from steelplan.materials import DEFAULT_STOCK_LENGTHS
 from steelplan.models import OptimizeRequest, StockSettings
 
-from steelplan.planning import plan_by_material
+from steelplan.planning import plan_by_material, validate_plan_input
 from steelplan.reports import (build_report, MATERIAL_WIDTHS, COMBINATION_WIDTHS,
                                REPORT_ROW_HEIGHT, REPORT_HEADER_HEIGHT, REPORT_PAGE_MARGIN)
 
@@ -163,14 +163,11 @@ def test_pdf_long_member_id_is_not_lost_in_fixed_height_cells(tmp_path):
     assert title in ''.join(text.split())
 
 
-def test_real_bom_member_rows_and_excel_quantities_match_each_source():
-    from pathlib import Path
-    from steelplan.bom import inspect_bom, parse_bom
-    from steelplan.planning import validate_plan_input
-    data = (Path(__file__).parent.parent / 'examples/ts_assem_sample.xlsx').read_bytes()
-    info = inspect_bom(data)['sheets'][0]
-    parsed = parse_bom(data, info['name'], info['header_row'], info['mapping'])
-    request = legacy_request(items=parsed['items'], time_limit=2)
+def test_legacy_member_rows_and_excel_quantities_match_each_source():
+    items = [part('P-01', 3, 2900, source_row=2), part('P-OVER', 1, 6184, source_row=3),
+             {**part('H-01', 2, 7300, source_row=4), 'spec': 'H300*300*10*15'},
+             {**part('PL-01', 1, source_row=5), 'spec': 'PLT12*100'}]
+    request = legacy_request(items=items, time_limit=2)
     settings = StockSettings(stock_lengths_by_type=DEFAULT_STOCK_LENGTHS)
     validation = validate_plan_input(request, settings)
     p = plan_by_material(request.model_copy(update={'exclude_invalid': True, 'exclusion_token': validation['exclusion_token']}), settings)
@@ -181,7 +178,7 @@ def test_real_bom_member_rows_and_excel_quantities_match_each_source():
     for row in p['report']['reconciliation']:
         expected[row['title']] += row['component_quantity']
         assert row['required_quantity'] == row['planned_quantity'] + row['excluded_quantity']
-    assert +actual == +expected
+    assert actual == +expected == {'P-01': 3, 'P-OVER': 2, 'H-01': 2}
     wb = load_workbook(io.BytesIO(export_xlsx(p)))
     exported = Counter()
     for row in wb['조합 리스트'].iter_rows(min_row=5, values_only=True):

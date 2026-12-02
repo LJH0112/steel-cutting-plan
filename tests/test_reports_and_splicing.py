@@ -1,18 +1,17 @@
 import copy
 import io
-import json
 import re
 import shutil
 import subprocess
 from collections import Counter
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 
 from app import app
-from steelplan.bom import inspect_bom, parse_bom
 from steelplan.exports import export_pdf, export_xlsx
 from steelplan.materials import DEFAULT_STOCK_LENGTHS
 from steelplan.models import OptimizeRequest, StockSettings
@@ -113,12 +112,15 @@ def test_paper_sizes_print_titles_and_page_numbers(size, width, height, orientat
     assert int(re.search(rb'/Count\s+(\d+)', pdf).group(1)) >= 2
 
 
-def test_real_format_sample_bom_and_export_quantities_match():
-    from pathlib import Path
-    data = (Path(__file__).parent.parent / 'examples/ts_assem_sample.xlsx').read_bytes()
-    info = inspect_bom(data)['sheets'][0]
-    parsed = parse_bom(data, info['name'], info['header_row'], info['mapping'])
-    req = legacy_request(items=parsed['items'])
+def test_legacy_mixed_material_plan_and_export_quantities_match():
+    workbook = load_workbook(Path(__file__).parent.parent / 'examples/ts_assem_sample.xlsx', read_only=True)
+    try:
+        items = [dict(title=title, material=material, spec=spec, length=length, quantity=quantity, source_row=row)
+                 for row, (_, title, material, spec, length, quantity, _, _) in
+                 enumerate(workbook.active.iter_rows(min_row=2, values_only=True), start=2) if spec]
+    finally:
+        workbook.close()
+    req = legacy_request(items=items)
     settings = StockSettings(stock_lengths_by_type=DEFAULT_STOCK_LENGTHS)
     validation = validate_plan_input(req, settings)
     p = plan_by_material(req.model_copy(update={'exclude_invalid': True, 'exclusion_token': validation['exclusion_token']}), settings)
